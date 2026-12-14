@@ -11,17 +11,17 @@
 // 暴露的 Lua API（完整清单运行时可用 api() / help() 自描述）：
 //   print(...)                  -> 捕获到命令响应中
 //   getBase("libxxx.so")        -> 模块基址（xdl）
-//   api([name])                 -> 返回结构化 API 说明表（name/sig/ret/desc/example）
-//   help()                      -> 把 API 清单打印到调试日志
-//   hookCPU(addr, function)     -> DobbyInstrument；回调 (regs, addr)，
+//   api([name[, quiet]])        -> 显示目录或单项说明并返回结构化表
+//   help([nameOrGroup])         -> 显示分组索引或详细说明
+//   hookCpu(addr, function)     -> DobbyInstrument；回调 (regs, addr)，
 //                                  用 regsOf(regs) 读、setReg(regs,"x0",v) 写。
 //                                  原函数照常执行。
-//   hookfunc(addr, function)    -> 同上（instrument，推荐写法）
-//   hookfunc(addr, replaceAddr) -> DobbyHook 原生替换（高级）；返回 handle 表：
+//   hookFunc(addr, function)    -> 同上（instrument，推荐写法）
+//   hookFunc(addr, replaceAddr) -> DobbyHook 原生替换（高级）；返回 handle 表：
 //                                  h.addr / h.orig / h.mode / h:remove() /
 //                                  h:hits() / h:call_original(...)
-//   removehook(addr)            -> DobbyDestroy 单个 hook
-//   remove_all_hook()           -> 销毁所有已安装的 hook
+//   removeHook(addr)            -> DobbyDestroy 单个 hook
+//   removeAllHook()           -> 销毁所有已安装的 hook
 //   call(function)              -> 稍后在进程主 / 渲染线程运行（无渲染循环
 //                                  或 Looper 时回退到独立兜底线程）
 //   msleep(ms)
@@ -31,9 +31,13 @@
 //
 //   · 注册方式改为 luaL_Reg，报错里显示真实函数名（不再是 '?'）；
 //   · hook 参数严格校验（地址必须可执行、替换地址不能为 0、多传参数直接报错）；
-//   · hookfunc 支持直接传 Lua function（instrument 模式，不会破坏原函数）；
+//   · hookFunc 支持直接传 Lua function（instrument 模式，不会破坏原函数）；
 //   · hook 返回值从裸 number 改为 handle 表（旧用法 ffi.cast 后调用会崩）。
 
+#include <android/log.h>
+#include <ctime>
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +45,8 @@
 #include <dlfcn.h>
 #include <map>
 #include <mutex>
+#include <condition_variable>
+#include <signal.h>
 #include <set>
 #include <string>
 #include <sys/mman.h>
@@ -64,6 +70,9 @@ extern "C" {
 #include <deque>
 #include "arthook/ArtHookApi.h"
 #include "arthook/OnLeave.h"
+
+#include <algorithm>
+#include "../../../LuaApiCatalog.h"
 
 namespace LuaEngine {
 
@@ -154,8 +163,8 @@ inline std::vector<std::string> g_logMessages;
 constexpr size_t kMaxLogMessages = 3000;
 inline size_t g_logBase = 0;   // 已丢弃的最旧条数（绝对序号偏移）
 
-inline std::map<uintptr_t, int> g_luaCallbacks;  // hookCPU：addr -> registry 引用
-inline std::set<uintptr_t> g_hookAddrs;          // hookfunc：已安装的地址集合
+inline std::map<uintptr_t, int> g_luaCallbacks;  // hookCpu：addr -> registry 引用
+inline std::set<uintptr_t> g_hookAddrs;          // hookFunc：已安装的地址集合
 inline std::map<uintptr_t, int> g_hookCounts;    // 每个 hook 的命中/回调次数
 inline std::map<uintptr_t, uintptr_t> g_hookTrampolines;  // replace 模式的 trampoline
 
@@ -169,7 +178,7 @@ struct ReplaceThunkInfo {
 inline std::map<uintptr_t, ReplaceThunkInfo> g_replaceThunks;
 // 64 位返回值的提示每脚本只打一次（旧实现每次 readPtr 都打，轮询会把日志刷爆）
 inline bool g_u64Warned = false;
-// 前向声明（定义在后面，但 removehook / __index 需要先引用）
+// 前向声明（定义在后面，但 removeHook / __index 需要先引用）
 inline void FreeReplaceThunk(uintptr_t addr);
 inline int Lua_JavaFields(lua_State* Ls);
 
@@ -198,13 +207,13 @@ struct NativeBtScope {
 
 // P1-22：回调里捕获的**目标侧**原生上下文（目标函数的返回地址 + 调用者帧指针）。
 // OnLeave 跳板把进入时的 x29/x30 存在自己的栈帧偏移 224/232（regs8 指针即帧基址）；
-// hookCPU 的 RegisterContext 直接有 fp/lr。nativeBacktrace 在回调里优先用它们，
+// hookCpu 的 RegisterContext 直接有 fp/lr。nativeBacktrace 在回调里优先用它们，
 // 这样拿到的是「目标函数被谁调用」的真实原生链，而不是 agent/LuaJIT 自己的帧。
 inline thread_local uintptr_t g_cb_target_fp = 0;
 inline thread_local uintptr_t g_cb_target_lr = 0;
 
 // ---------- 回调安全：目标线程剩余栈检查 ----------
-// hookAfter / hookfunc(instrument) / artHook 的回调都在**目标线程**上同步执行 Lua。
+// hookAfter / hookFunc(instrument) / artHook 的回调都在**目标线程**上同步执行 Lua。
 // 如果该线程本来就接近栈底（Java 深调用链很常见），Lua/JIT 再压栈会直接把目标打爆
 //  "likely due to stack overflow"）。这里在进回调前检查剩余栈，
 // 不足就跳过回调并记日志 —— 宁可不回调，也不能崩目标进程。
@@ -239,7 +248,7 @@ inline std::map<std::string, uintptr_t> g_baseCache;
 // 本次 agent 实例 id：仅可观测（区分不同 agent 实例），不改变 socket 设计。
 inline uint64_t g_instanceId = 0;
 
-// 引擎启动时间（self_info / status 用）
+// 引擎启动时间（selfInfo / status 用）
 inline const std::chrono::steady_clock::time_point g_startTime =
     std::chrono::steady_clock::now();
 
@@ -294,7 +303,7 @@ inline bool AddrIsMapped(uintptr_t addr) {
 }
 
 // 主线程（渲染循环）任务队列，由 eglSwapBuffers hook 泵出。
-// P1-5：每个任务带 id，执行结果（ok/err）可查询（call_done(id) / call_stats()）。
+// P1-5：每个任务带 id，执行结果（ok/err）可查询（callDone(id) / callStats()）。
 struct MainCallTask {
     int id = 0;
     int ref = LUA_NOREF;
@@ -337,6 +346,8 @@ inline uint64_t NowMs() {
 
 inline void PushLog(const std::string& msg);
 inline void ProcessMainThreadTasks();
+// hook 样本回放（定义在 DobbyHandler 之前）：泵线程与 RunScript 都会调
+inline void DrainHookSamples(int maxBatch = 128);
 
 // ProcessMainThreadTasks 的可选泵：hook eglSwapBuffers（游戏每帧
 // 调用一次），在那里运行排队的 "call" 任务。
@@ -389,6 +400,8 @@ inline void FallbackPumpLoop() {
         }
         if (!g_fallbackPumpRunning.load()) break;
         ProcessMainThreadTasks();
+        // hook 回调的延迟回放：在**这条专用线程**上跑 Lua，不占游戏线程
+        DrainHookSamples();
     }
 }
 
@@ -461,18 +474,730 @@ inline size_t LogCount() {
     return g_logBase + g_logMessages.size();
 }
 
+// ── 日志池（log / logAll / clearLogBuffer） ─────────────────────────
+// 与 PushLog 的内部诊断日志分家：PushLog 只进 logcat，
+// 日志池是**脚本自己**用 log() 写进去、能被 logAll/clearLogBuffer 管理的内容。
+struct LogEntry {
+    int         seq = 0;      // 第几条（1 起，单调递增，clearLogBuffer 后从 1 重新开始）
+    std::string line;         // 已格式化："[HH:MM:SS]文本 第N条日志"
+};
+inline std::mutex             g_poolMutex;
+inline std::vector<LogEntry>  g_logPool;
+inline int                    g_poolSeq = 0;
+constexpr size_t              kMaxLogPool = 3000;
+
+// 本次脚本执行的即时输出：print / log 都写这里，随 lua 命令的响应一次返回。
+// 用 thread_local，hook 回调线程没有它 → 落到 logcat，不会污染别人的输出。
+inline thread_local std::string* t_runOut = nullptr;
+inline thread_local bool t_runOutTruncated = false;
+constexpr size_t kRunOutputLimit = 768 * 1024;
+
+// 把一行输出实时推给 App（脚本还在跑的时候日志框就能看到）。
+// 实现在 socket/socket.cpp，没连客户端时是空操作。
+// id = 当前脚本 id（0 表示来自 hook 回调等非脚本上下文）。
+extern "C" void AgentPushOutput(int id, const char* s, int len);
+
+// 当前线程正在执行的脚本 id（socket 层派发脚本时设置）
+inline thread_local int t_scriptId = 0;
+
+inline void RunOutAppend(const std::string& line) {
+    if (t_runOut) {
+        if (t_runOutTruncated) return;
+        if (line.size() >= kRunOutputLimit - t_runOut->size()) {
+            constexpr char truncated[] = "…（脚本输出已达上限）";
+            t_runOut->append(truncated);
+            t_runOut->push_back('\n');
+            AgentPushOutput(t_scriptId, truncated, sizeof(truncated) - 1);
+            t_runOutTruncated = true;
+            return;
+        }
+        t_runOut->append(line);
+        t_runOut->push_back('\n');
+        AgentPushOutput(t_scriptId, line.data(), int(line.size()));
+    } else {
+        __android_log_print(ANDROID_LOG_INFO, "ATraceLua", "%s", line.c_str());
+    }
+}
+
+inline std::string LogStamp() {
+    time_t t = time(nullptr);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char b[16];
+    snprintf(b, sizeof(b), "[%02d:%02d:%02d]",
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    return std::string(b);
+}
+
+// 写入日志池：格式固定为 "[时间戳]文本 第x条日志"，返回格式化后的整行。
+inline std::string LogPoolPush(const std::string& text) {
+    std::lock_guard<std::mutex> lk(g_poolMutex);
+    LogEntry e;
+    e.seq = ++g_poolSeq;
+    e.line = LogStamp() + text + " 第" + std::to_string(e.seq) + "条日志";
+    g_logPool.push_back(e);
+    if (g_logPool.size() > kMaxLogPool) {
+        size_t drop = g_logPool.size() - kMaxLogPool;
+        g_logPool.erase(g_logPool.begin(), g_logPool.begin() + (long)drop);
+    }
+    return e.line;
+}
+
+inline bool LogPoolFind(int seq, std::string* out) {
+    std::lock_guard<std::mutex> lk(g_poolMutex);
+    for (const auto& e : g_logPool) {
+        if (e.seq == seq) { *out = e.line; return true; }
+    }
+    return false;
+}
+
+inline std::vector<std::string> LogPoolAll() {
+    std::lock_guard<std::mutex> lk(g_poolMutex);
+    std::vector<std::string> out;
+    out.reserve(g_logPool.size());
+    for (const auto& e : g_logPool) out.push_back(e.line);
+    return out;
+}
+
+inline size_t LogPoolSize() {
+    std::lock_guard<std::mutex> lk(g_poolMutex);
+    return g_logPool.size();
+}
+
+inline size_t LogPoolClear() {
+    std::lock_guard<std::mutex> lk(g_poolMutex);
+    size_t n = g_logPool.size();
+    g_logPool.clear();
+    g_poolSeq = 0;
+    return n;
+}
+
+// ── 极简 JSON 工具（脚本菜单/输入框的请求与回包）──────────────────
+inline std::string JsonEsc(const std::string& in) {
+    std::string o;
+    o.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"':  o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    snprintf(b, sizeof(b), "\\u%04x", (unsigned)c);
+                    o += b;
+                } else {
+                    o.push_back((char)c);
+                }
+        }
+    }
+    return o;
+}
+
+// 取 JSON 里的整数字段（"name":123），找不到返回 def。
+inline int JsonIntField(const std::string& js, const std::string& name, int def) {
+    std::string key = "\"" + name + "\"";
+    size_t p = js.find(key);
+    if (p == std::string::npos) return def;
+    p = js.find(':', p + key.size());
+    if (p == std::string::npos) return def;
+    ++p;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t')) ++p;
+    if (p < js.size() && (js[p] == 't' || js[p] == 'f')) {
+        return js.compare(p, 4, "true") == 0 ? 1 : 0;
+    }
+    return atoi(js.c_str() + p);
+}
+
+// 取 JSON 字符串数组字段（"values":["a","b"]），返回个数。
+inline int JsonStringArray(const std::string& js, const std::string& name,
+                           std::vector<std::string>* out) {
+    std::string key = "\"" + name + "\"";
+    size_t p = js.find(key);
+    if (p == std::string::npos) return 0;
+    p = js.find('[', p);
+    if (p == std::string::npos) return 0;
+    size_t e = js.find(']', p);
+    if (e == std::string::npos) e = js.size();
+    std::string body = js.substr(p + 1, e - p - 1);
+    int n = 0;
+    bool inStr = false, esc = false;
+    std::string cur;
+    for (size_t i = 0; i < body.size(); ++i) {
+        char c = body[i];
+        if (inStr) {
+            if (esc) {
+                switch (c) {
+                    case 'n': cur.push_back('\n'); break;
+                    case 'r': cur.push_back('\r'); break;
+                    case 't': cur.push_back('\t'); break;
+                    case 'u': {
+                        if (i + 4 < body.size()) {
+                            unsigned v = (unsigned)strtoul(body.substr(i + 1, 4).c_str(), nullptr, 16);
+                            if (v < 0x80) cur.push_back((char)v);
+                            else if (v < 0x800) {
+                                cur.push_back((char)(0xC0 | (v >> 6)));
+                                cur.push_back((char)(0x80 | (v & 0x3F)));
+                            } else {
+                                cur.push_back((char)(0xE0 | (v >> 12)));
+                                cur.push_back((char)(0x80 | ((v >> 6) & 0x3F)));
+                                cur.push_back((char)(0x80 | (v & 0x3F)));
+                            }
+                            i += 4;
+                        }
+                        break;
+                    }
+                    default: cur.push_back(c);
+                }
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                inStr = false;
+                if (out) out->push_back(cur);
+                ++n;
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        } else if (c == '"') {
+            inStr = true;
+            cur.clear();
+        }
+    }
+    return n;
+}
+
+// 等待 UI 选择期间临时释放 Lua 锁：否则 hook 回调（目标线程）会被卡住，
+// 目标 App 直接卡死/超时。
+struct LuaUiUnlock {
+    LuaUiUnlock()  { g_luaMutex.unlock(); }
+    ~LuaUiUnlock() { g_luaMutex.lock(); }
+};
+
+// 脚本卡在菜单/输入框上时，让 socket 层知道"这个脚本是暂停而不是在执行"，
+// 从而允许别的脚本插进来跑（多线程 lua）。
+extern "C" void AgentScriptPause(int delta);
+
+extern "C" int AgentUiRequest(const char* json, char* out, int cap);
+
+inline int CallbackDepthNow();
+inline uintptr_t CheckAddr(lua_State* Ls, int idx);
+inline std::string HexStr64(uint64_t v);
+
+inline std::string BreakpointRequest(const std::string& request) {
+    // The App owns the root breakpoint service. Reuse its asynchronous UI request
+    // transport without creating a menu. Do not call from a hook callback.
+    if (CallbackDepthNow() > 0) return "ERR breakpoint log requests are not available inside hook callbacks";
+    std::vector<char> result(1024 * 1024 - 4096);
+    int rc;
+    {
+        LuaUiUnlock unlock;
+        rc = AgentUiRequest(request.c_str(), result.data(), int(result.size()));
+    }
+    return rc == 0 ? std::string(result.data()) : "ERR ATrace App is not connected";
+}
+
+inline std::string RequestBreakpointLogs(bool clear) {
+    if (CallbackDepthNow() > 0) return {};
+    const auto result = BreakpointRequest(std::string("{\"kind\":\"bp_logs\",\"pid\":") +
+        std::to_string(getpid()) + ",\"clear\":" + (clear ? "true}" : "false}"));
+    return result.rfind("ERR", 0) == 0 ? "[bp log] " + result : result;
+}
+
+inline int Lua_BpLogs(lua_State* Ls) {
+    const auto max = luaL_optinteger(Ls, 1, 200);
+    const auto skip = luaL_optinteger(Ls, 2, 0);
+    const auto result = BreakpointRequest("{\"kind\":\"bp_logs\",\"pid\":" +
+        std::to_string(getpid()) + ",\"max\":" + std::to_string(max) +
+        ",\"skip\":" + std::to_string(skip) + "}");
+    lua_pushlstring(Ls, result.data(), result.size());
+    return 1;
+}
+
+inline int Lua_BpCapture(lua_State* Ls) {
+    const auto address = CheckAddr(Ls, 1);
+    const char* reg = luaL_checkstring(Ls, 2);
+    const auto offset = luaL_checkinteger(Ls, 3);
+    const auto size = luaL_checkinteger(Ls, 4);
+    const char* condition = luaL_optstring(Ls, 5, "");
+    luaL_argcheck(Ls, size >= 0 && size <= 1024, 4, "size must be 0..1024");
+    const auto result = BreakpointRequest("{\"kind\":\"bp_capture\",\"pid\":" +
+        std::to_string(getpid()) + ",\"addr\":\"" + HexStr64(address) +
+        "\",\"reg\":\"" + JsonEsc(reg) + "\",\"offset\":\"" + std::to_string(offset) +
+        "\",\"size\":" + std::to_string(size) +
+        ",\"cond\":\"" + JsonEsc(condition) + "\"}");
+    lua_pushboolean(Ls, result.rfind("OK", 0) == 0);
+    lua_pushlstring(Ls, result.data(), result.size());
+    return 2;
+}
+
+// ---------- Lua：脚本绘制（命令批量转发给 App 悬浮层渲染）----------
+// agent 在目标进程里没有 UI；绘制统一由 App 的 ScriptDraw 全屏 overlay 完成。
+// 为避免每条图元一次 socket 往返：这里先攒批，msleep()/脚本结束/显式 drawFlush()
+// 时一次性 {"kind":"draw","noreply":true,"items":[...]} 发过去。
+struct DrawBatchBuffer {
+    std::mutex mu;
+    std::vector<std::string> items;
+    size_t bytes = 0;
+};
+inline DrawBatchBuffer& DrawBuffer() {
+    static DrawBatchBuffer buffer;
+    return buffer;
+}
+
+inline std::string Base64Enc(const std::string& raw) {
+    static const char kChars[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((raw.size() + 2) / 3 * 4);
+    size_t i = 0;
+    while (i + 2 < raw.size()) {
+        const uint32_t v = (uint32_t(uint8_t(raw[i])) << 16) |
+                           (uint32_t(uint8_t(raw[i + 1])) << 8) |
+                           uint32_t(uint8_t(raw[i + 2]));
+        out += kChars[(v >> 18) & 63];
+        out += kChars[(v >> 12) & 63];
+        out += kChars[(v >> 6) & 63];
+        out += kChars[v & 63];
+        i += 3;
+    }
+    if (i + 1 == raw.size()) {
+        const uint32_t v = uint32_t(uint8_t(raw[i])) << 16;
+        out += kChars[(v >> 18) & 63];
+        out += kChars[(v >> 12) & 63];
+        out += "==";
+    } else if (i + 2 == raw.size()) {
+        const uint32_t v = (uint32_t(uint8_t(raw[i])) << 16) |
+                           (uint32_t(uint8_t(raw[i + 1])) << 8);
+        out += kChars[(v >> 18) & 63];
+        out += kChars[(v >> 12) & 63];
+        out += kChars[(v >> 6) & 63];
+        out += '=';
+    }
+    return out;
+}
+
+inline bool Base64Dec(const std::string& text, std::string& out) {
+    static const char kChars[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int table[256];
+    memset(table, -1, sizeof(table));
+    for (int i = 0; i < 64; ++i) table[uint8_t(kChars[i])] = i;
+    out.clear();
+    out.reserve(text.size() / 4 * 3 + 3);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char ch : text) {
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+        if (ch == '=') break;
+        const int value = table[uint8_t(ch)];
+        if (value < 0) return false;
+        acc = (acc << 6) | uint32_t(value);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += char((acc >> bits) & 0xFF);
+        }
+    }
+    return true;
+}
+
+inline void FlushDrawBatch() {
+    if (CallbackDepthNow() > 0) return;   // 回调里不碰 socket
+    std::vector<std::string> items;
+    {
+        std::lock_guard<std::mutex> lk(DrawBuffer().mu);
+        if (DrawBuffer().items.empty()) return;
+        items.swap(DrawBuffer().items);
+        DrawBuffer().bytes = 0;
+    }
+    std::string json = "{\"kind\":\"draw\",\"noreply\":true,\"items\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) json += ',';
+        json += items[i];
+    }
+    json += "]}";
+    LuaUiUnlock unlock;
+    AgentUiRequest(json.c_str(), nullptr, 0);
+}
+
+inline void QueueDrawItem(const std::string& item) {
+    bool flush = false;
+    {
+        std::lock_guard<std::mutex> lk(DrawBuffer().mu);
+        DrawBuffer().bytes += item.size();
+        DrawBuffer().items.push_back(item);
+        flush = DrawBuffer().items.size() >= 96 || DrawBuffer().bytes >= 32 * 1024;
+    }
+    if (flush) FlushDrawBatch();
+}
+
+inline bool DrawCallbackGuard(lua_State* Ls) {
+    if (CallbackDepthNow() > 0) {
+        luaL_error(Ls, "绘制接口不能在 hook 回调里调用（请用 call() 投递）");
+        return true;
+    }
+    return false;
+}
+
+// 颜色：number(0xAARRGGBB) 或 "#RRGGBB"/"#AARRGGBB"；输出 "#AARRGGBB"。
+inline bool DrawColor(lua_State* Ls, int index, std::string& out) {
+    uint32_t argb = 0xFFFF4444u;
+    if (!lua_isnoneornil(Ls, index)) {
+        if (lua_type(Ls, index) == LUA_TNUMBER) {
+            argb = uint32_t(int64_t(lua_tonumber(Ls, index)));
+        } else {
+            const char* text = lua_tostring(Ls, index);
+            if (!text) return false;
+            std::string t;
+            for (const char* p = text; *p; ++p) {
+                if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') t += *p;
+            }
+            if (!t.empty() && t[0] == '#') t.erase(0, 1);
+            if (t.size() == 3) t = std::string(2, t[0]) + std::string(2, t[1]) +
+                                 std::string(2, t[2]);
+            if (t.size() != 6 && t.size() != 8) return false;
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long value = strtoul(t.c_str(), &end, 16);
+            if (errno || !end || *end) return false;
+            argb = t.size() == 6 ? (0xFF000000u | uint32_t(value)) : uint32_t(value);
+        }
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "#%08x", argb);
+    out = buf;
+    return true;
+}
+
+inline int Lua_DrawText(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    const double x = luaL_checknumber(Ls, 1);
+    const double y = luaL_checknumber(Ls, 2);
+    size_t len = 0;
+    const char* text = luaL_checklstring(Ls, 3, &len);
+    if (len > 2048) return luaL_error(Ls, "drawText 文本超过 2048 字节");
+    const double size = luaL_optnumber(Ls, 4, 0);
+    std::string color;
+    if (!DrawColor(Ls, 5, color)) return luaL_argerror(Ls, 5, "颜色需为 0xAARRGGBB 或 \"#AARRGGBB\"");
+    char head[256];
+    snprintf(head, sizeof(head),
+             "{\"op\":\"text\",\"x\":%.2f,\"y\":%.2f,\"size\":%.2f,\"color\":\"%s\",\"text\":\"",
+             x, y, size, color.c_str());
+    std::string item = head;
+    item += JsonEsc(std::string(text, len));
+    item += "\"}";
+    QueueDrawItem(item);
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+inline int Lua_DrawLine(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    const double x1 = luaL_checknumber(Ls, 1);
+    const double y1 = luaL_checknumber(Ls, 2);
+    const double x2 = luaL_checknumber(Ls, 3);
+    const double y2 = luaL_checknumber(Ls, 4);
+    const double width = luaL_optnumber(Ls, 5, 0);
+    std::string color;
+    if (!DrawColor(Ls, 6, color)) return luaL_argerror(Ls, 6, "颜色需为 0xAARRGGBB 或 \"#AARRGGBB\"");
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"op\":\"line\",\"x1\":%.2f,\"y1\":%.2f,\"x2\":%.2f,\"y2\":%.2f,"
+             "\"width\":%.2f,\"color\":\"%s\"}",
+             x1, y1, x2, y2, width, color.c_str());
+    QueueDrawItem(buf);
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+inline int Lua_DrawBox(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    const double x = luaL_checknumber(Ls, 1);
+    const double y = luaL_checknumber(Ls, 2);
+    const double w = luaL_checknumber(Ls, 3);
+    const double h = luaL_checknumber(Ls, 4);
+    std::string color;
+    if (!DrawColor(Ls, 5, color)) return luaL_argerror(Ls, 5, "颜色需为 0xAARRGGBB 或 \"#AARRGGBB\"");
+    const bool filled = lua_toboolean(Ls, 6) != 0;
+    const double width = luaL_optnumber(Ls, 7, 0);
+    char buf[288];
+    snprintf(buf, sizeof(buf),
+             "{\"op\":\"box\",\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f,"
+             "\"color\":\"%s\",\"filled\":%s,\"width\":%.2f}",
+             x, y, w, h, color.c_str(), filled ? "true" : "false", width);
+    QueueDrawItem(buf);
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+inline int Lua_DrawCircle(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    const double cx = luaL_checknumber(Ls, 1);
+    const double cy = luaL_checknumber(Ls, 2);
+    const double r = luaL_checknumber(Ls, 3);
+    std::string color;
+    if (!DrawColor(Ls, 4, color)) return luaL_argerror(Ls, 4, "颜色需为 0xAARRGGBB 或 \"#AARRGGBB\"");
+    const bool filled = lua_toboolean(Ls, 5) != 0;
+    const double width = luaL_optnumber(Ls, 6, 0);
+    char buf[288];
+    snprintf(buf, sizeof(buf),
+             "{\"op\":\"circle\",\"cx\":%.2f,\"cy\":%.2f,\"r\":%.2f,"
+             "\"color\":\"%s\",\"filled\":%s,\"width\":%.2f}",
+             cx, cy, r, color.c_str(), filled ? "true" : "false", width);
+    QueueDrawItem(buf);
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+inline int Lua_DrawPoint(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    const double x = luaL_checknumber(Ls, 1);
+    const double y = luaL_checknumber(Ls, 2);
+    const double size = luaL_optnumber(Ls, 3, 0);
+    std::string color;
+    if (!DrawColor(Ls, 4, color)) return luaL_argerror(Ls, 4, "颜色需为 0xAARRGGBB 或 \"#AARRGGBB\"");
+    char buf[224];
+    snprintf(buf, sizeof(buf),
+             "{\"op\":\"point\",\"x\":%.2f,\"y\":%.2f,\"size\":%.2f,\"color\":\"%s\"}",
+             x, y, size, color.c_str());
+    QueueDrawItem(buf);
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+inline int Lua_DrawClear(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    // 只入队、不单独 flush：让 drawClear + 本帧图元一起提交，
+    // 每秒少一个 UIREQ，也少一次全屏重绘（动画循环常见写法）。
+    QueueDrawItem("{\"op\":\"clear\"}");
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+inline int Lua_DrawFlush(lua_State* Ls) {
+    (void)Ls;
+    FlushDrawBatch();
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+// 请求 App 拿屏幕尺寸（像素）；返回 w, h, density。
+inline int Lua_DrawScreen(lua_State* Ls) {
+    if (DrawCallbackGuard(Ls)) return 0;
+    std::vector<char> result(4096);
+    int rc = 0;
+    {
+        LuaUiUnlock unlock;
+        rc = AgentUiRequest("{\"kind\":\"draw_info\"}", result.data(),
+                            int(result.size()));
+    }
+    int width = 0, height = 0;
+    double density = 1.0;
+    if (rc == 0 && sscanf(result.data(), "OK %d %d %lf", &width, &height, &density) == 3) {
+        lua_pushinteger(Ls, width);
+        lua_pushinteger(Ls, height);
+        lua_pushnumber(Ls, density);
+        return 3;
+    }
+    lua_pushnil(Ls);
+    lua_pushliteral(Ls, "ERR ATrace App is not connected");
+    return 2;
+}
+
+// ---------- Lua：文件读写（App 侧执行；目标进程没权限时由 App 走 root）----------
+inline std::string AgentFileRequest(const std::string& json) {
+    if (CallbackDepthNow() > 0) {
+        return "ERR 文件接口不能在 hook 回调里调用（请用 call() 投递）";
+    }
+    std::vector<char> result(1024 * 1024 - 4096);
+    int rc = 0;
+    {
+        LuaUiUnlock unlock;
+        rc = AgentUiRequest(json.c_str(), result.data(), int(result.size()));
+    }
+    if (rc == 0) return std::string(result.data());
+    if (rc == -2) return "ERR 脚本已被用户强制结束";
+    return "ERR ATrace App is not connected";
+}
+
+inline int Lua_ReadFile(lua_State* Ls) {
+    const char* path = luaL_checkstring(Ls, 1);
+    const lua_Integer offset = luaL_optinteger(Ls, 2, 0);
+    const lua_Integer size = luaL_optinteger(Ls, 3, 512 * 1024);
+    if (offset < 0) return luaL_argerror(Ls, 2, "offset 不能为负");
+    const auto clampSize = std::clamp<lua_Integer>(size, 1, 512 * 1024);
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"kind\":\"file_read\",\"path\":\"%s\",\"offset\":%lld,\"size\":%d}",
+             JsonEsc(path).c_str(), (long long)offset, (int)clampSize);
+    const std::string reply = AgentFileRequest(buf);
+    if (reply.rfind("OK ", 0) != 0) {
+        lua_pushnil(Ls);
+        lua_pushlstring(Ls, reply.data(), reply.size());
+        return 2;
+    }
+    const size_t sp = reply.find(' ', 3);
+    if (sp == std::string::npos) {
+        lua_pushnil(Ls);
+        lua_pushliteral(Ls, "ERR 文件返回格式异常");
+        return 2;
+    }
+    std::string decoded;
+    if (!Base64Dec(reply.substr(sp + 1), decoded)) {
+        lua_pushnil(Ls);
+        lua_pushliteral(Ls, "ERR 文件 base64 解码失败");
+        return 2;
+    }
+    lua_pushlstring(Ls, decoded.data(), decoded.size());
+    lua_pushnil(Ls);
+    lua_pushboolean(Ls, reply.size() > 3 && reply[3] == '1');
+    return 3;
+}
+
+inline int Lua_WriteFile(lua_State* Ls) {
+    const char* path = luaL_checkstring(Ls, 1);
+    size_t len = 0;
+    const char* data = luaL_checklstring(Ls, 2, &len);
+    const bool append = lua_toboolean(Ls, 3) != 0;
+    if (len > 512 * 1024) {
+        return luaL_error(Ls, "单次写入超过 512 KiB，请用 append 分段写");
+    }
+    const std::string request =
+        std::string("{\"kind\":\"file_write\",\"path\":\"") + JsonEsc(path) +
+        "\",\"append\":" + (append ? "true" : "false") +
+        ",\"data\":\"" + Base64Enc(std::string(data, len)) + "\"}";
+    const std::string reply = AgentFileRequest(request);
+    if (reply.rfind("OK", 0) == 0) {
+        lua_pushboolean(Ls, 1);
+        lua_pushinteger(Ls, static_cast<lua_Integer>(strtoll(reply.c_str() + 2, nullptr, 10)));
+        return 2;
+    }
+    lua_pushnil(Ls);
+    lua_pushlstring(Ls, reply.data(), reply.size());
+    return 2;
+}
+
+inline int Lua_FileExists(lua_State* Ls) {
+    const char* path = luaL_checkstring(Ls, 1);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "{\"kind\":\"file_exists\",\"path\":\"%s\"}",
+             JsonEsc(path).c_str());
+    const std::string reply = AgentFileRequest(buf);
+    if (reply == "OK 1" || reply == "OK 1\n") {
+        lua_pushboolean(Ls, 1);
+        return 1;
+    }
+    if (reply == "OK 0" || reply == "OK 0\n") {
+        lua_pushboolean(Ls, 0);
+        return 1;
+    }
+    lua_pushnil(Ls);
+    lua_pushlstring(Ls, reply.data(), reply.size());
+    return 2;
+}
+
 // ---------- Dobby instrument 回调 ----------
+// ── hook 回调「原生采集 + 延迟回放」 ────────────────────────────────────
+// 以前 DobbyHandler 直接在**目标线程**上 lua_pcall：游戏线程会被 Lua 卡住，
+// 回调里一旦碰 read*/call/托管方法，就会在错误的线程/上下文里干活（随机崩）。
+// 现在目标线程只做一件事：把入口寄存器快照写进无锁环形队列，立刻返回。
+// 真正的 Lua 回调由脚本侧（兜底泵线程 / run_lua 前后）统一回放。
+struct HookSample {
+    uintptr_t func = 0;
+    uint64_t seq = 0;
+    RegisterContext regs{};
+};
+inline constexpr uint32_t kHookRingSize = 4096;      // 必须是 2 的幂
+inline HookSample g_hookRing[kHookRingSize];
+inline std::atomic<uint32_t> g_hookRingHead{0};      // 生产者（目标线程）
+inline std::atomic<uint32_t> g_hookRingTail{0};      // 消费者（脚本侧）
+inline std::atomic<uint64_t> g_hookSeq{0};
+inline std::atomic<uint64_t> g_hookDropped{0};       // 环形满导致的丢弃
+inline std::atomic<uint64_t> g_afterDropped{0};      // hookAfter 抢不到 VM 锁的次数
+inline std::atomic<bool> g_hookDefer{true};          // 默认延迟派发
+inline thread_local bool g_inHookDrain = false;
+
+inline bool EnqueueHookSample(uintptr_t func, RegisterContext* ctx) {
+    const uint32_t head = g_hookRingHead.load(std::memory_order_relaxed);
+    const uint32_t next = (head + 1) & (kHookRingSize - 1);
+    if (next == g_hookRingTail.load(std::memory_order_acquire)) {
+        g_hookDropped.fetch_add(1, std::memory_order_relaxed);
+        return false;   // 满了就丢：宁可少抓一帧，也不能卡住目标线程
+    }
+    HookSample& s = g_hookRing[head];
+    s.func = func;
+    s.seq = g_hookSeq.fetch_add(1) + 1;
+    memcpy(&s.regs, ctx, sizeof(RegisterContext));
+    g_hookRingHead.store(next, std::memory_order_release);
+    return true;
+}
+
+// 在脚本侧回放。maxBatch 限制单次处理量，避免一个高温 hook 把泵吃满。
+inline void DrainHookSamples(int maxBatch) {
+    if (g_inHookDrain) return;      // 防重入（回调里又触发 drain）
+    g_inHookDrain = true;
+    for (int n = 0; n < maxBatch; ++n) {
+        const uint32_t tail = g_hookRingTail.load(std::memory_order_relaxed);
+        if (tail == g_hookRingHead.load(std::memory_order_acquire)) break;
+        HookSample& s = g_hookRing[tail];
+        const uintptr_t func = s.func;
+        auto it = g_luaCallbacks.find(func);
+        bool handled = true;
+        if (it != g_luaCallbacks.end() && L) {
+            std::unique_lock<std::recursive_timed_mutex> lk(g_luaMutex, std::defer_lock);
+            // 脚本正在长时间执行时不要死等：留着下一轮再回放
+            if (!lk.try_lock_for(std::chrono::milliseconds(50))) {
+                handled = false;
+            } else {
+                g_cb_target_fp = (uintptr_t)s.regs.fp;
+                g_cb_target_lr = (uintptr_t)s.regs.lr;
+                lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
+                lua_pushlightuserdata(L, &s.regs);   // regsOf/setReg 对快照同样有效
+                lua_pushinteger(L, (lua_Integer)func);
+                PushCallbackDepthEnter();
+                NativeBtScope btScope;
+                int rc = lua_pcall(L, 2, 0, 0);
+                PushCallbackDepthLeave();
+                if (rc != LUA_OK) {
+                    const char* err = lua_tostring(L, -1);
+                    PushLog(std::string("[Hook错误] ") + (err ? err : "未知错误"));
+                    lua_pop(L, 1);
+                }
+            }
+        }
+        if (!handled) break;
+        g_hookRingTail.store((tail + 1) & (kHookRingSize - 1), std::memory_order_release);
+    }
+    g_inHookDrain = false;
+}
+
 inline void DobbyHandler(RegisterContext* ctx, const HookEntryInfo* info) {
     if (!L) return;
-    std::lock_guard<std::recursive_timed_mutex> lock(g_luaMutex);
+    const uintptr_t funcAddr = (uintptr_t)info->function_address;
+    if (g_hookDefer.load(std::memory_order_relaxed)) {
+        // 目标线程上只做一次 memcpy，绝不进 Lua VM、绝不取锁
+        g_hookCounts[funcAddr]++;
+        if (!CallbackStackOk(8 * 1024)) return;
+        EnqueueHookSample(funcAddr, ctx);
+        return;
+    }
+    std::unique_lock<std::recursive_timed_mutex> lock(g_luaMutex, std::defer_lock);
+    if (!lock.try_lock_for(std::chrono::milliseconds(2))) {
+        g_afterDropped.fetch_add(1, std::memory_order_relaxed);
+        return;   // 同步模式：等不到 VM 锁就丢，绝不卡住目标线程
+    }
     // P1-22：目标线程剩余栈不足时直接跳过回调。必须放在**任何 ctx 构造/日志**之前：
     // 旧位置在 ctx 之后，而 ctx 里的 PushU64Safe 首次打日志会调用 snprintf（需 ~0x150 栈），
     // 在深栈 Java 线程上直接把目标打爆（实测 tombstone: SIGSEGV in __vfprintf）。
     if (!CallbackStackOk()) {
-        PushLog("[回调跳过] 目标线程剩余栈不足 64KB（避免栈溢出崩溃）：hookCPU 回调未执行");
+        PushLog("[回调跳过] 目标线程剩余栈不足 64KB（避免栈溢出崩溃）：hookCpu 回调未执行");
         return;
     }
-    // P1-22：捕获目标侧 fp/lr（hookCPU 的 RegisterContext 有现成字段）
+    // P1-22：捕获目标侧 fp/lr（hookCpu 的 RegisterContext 有现成字段）
     g_cb_target_fp = (uintptr_t)ctx->fp;
     g_cb_target_lr = (uintptr_t)ctx->lr;
     uintptr_t func_addr = (uintptr_t)info->function_address;
@@ -539,8 +1264,263 @@ inline int Lua_Print(lua_State* Ls) {
         }
         out += " ";
     }
-    PushLog(out);
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    RunOutAppend(out);
     return 0;
+}
+
+// ---------- Lua：日志（print / log / logAll / clearLogBuffer）----------
+// 语义（与用户约定）：
+//   print(...)      只打印一次，**不进**日志池
+//   log(text)       打印一次，并且进日志池，格式 "[时间戳]文本 第x条日志"
+//   log(nil, n)     查询模式：输出第 n 条日志（不存在返回 nil）
+//   logAll()        输出日志池里的全部日志
+//   clearLogBuffer()清空日志池，返回清掉的条数
+inline std::string LuaJoinArgs(lua_State* Ls, int from) {
+    int n = lua_gettop(Ls);
+    std::string out;
+    for (int i = from; i <= n; i++) {
+        size_t len = 0;
+        const char* str = lua_tolstring(Ls, i, &len);
+        if (str) {
+            out.append(str, len);
+        } else if (lua_istable(Ls, i) || lua_isuserdata(Ls, i)) {
+            bool done = false;
+            if (luaL_getmetafield(Ls, i, "__tostring")) {
+                lua_pushvalue(Ls, i);
+                if (lua_pcall(Ls, 1, 1, 0) == LUA_OK) {
+                    const char* ts = lua_tostring(Ls, -1);
+                    if (ts) { out.append(ts); done = true; }
+                }
+                lua_pop(Ls, 1);
+            }
+            if (!done) {
+                char b[64];
+                snprintf(b, sizeof(b), "%s: %p",
+                         lua_istable(Ls, i) ? "table" : "userdata",
+                         lua_topointer(Ls, i));
+                out.append(b);
+            }
+        } else if (lua_isboolean(Ls, i)) {
+            out.append(lua_toboolean(Ls, i) ? "true" : "false");
+        } else if (lua_isnil(Ls, i)) {
+            out.append("nil");
+        } else {
+            char b[64];
+            snprintf(b, sizeof(b), "%s: %p", lua_typename(Ls, lua_type(Ls, i)),
+                     lua_topointer(Ls, i));
+            out.append(b);
+        }
+        if (i < n) out.push_back(' ');
+    }
+    return out;
+}
+
+inline int Lua_Log(lua_State* Ls) {
+    int n = lua_gettop(Ls);
+    // log(nil, n)：查询第 n 条
+    if (n >= 1 && lua_isnil(Ls, 1)) {
+        int want = (n >= 2) ? (int)luaL_checkinteger(Ls, 2) : 0;
+        std::string line;
+        if (want > 0 && LogPoolFind(want, &line)) {
+            RunOutAppend(line);
+            lua_pushstring(Ls, line.c_str());
+            return 1;
+        }
+        std::string msg = "[log] 没有第" + std::to_string(want) + "条日志";
+        RunOutAppend(msg);
+        lua_pushnil(Ls);
+        return 1;
+    }
+    std::string line = LogPoolPush(LuaJoinArgs(Ls, 1));
+    RunOutAppend(line);
+    lua_pushstring(Ls, line.c_str());
+    return 1;
+}
+
+inline std::string RequestBreakpointLogs(bool clear);
+
+inline int Lua_LogAll(lua_State* Ls) {
+    std::vector<std::string> all = LogPoolAll();
+    std::string out;
+    for (size_t i = 0; i < all.size(); ++i) {
+        out += all[i];
+        if (i + 1 < all.size()) out.push_back('\n');
+    }
+    const std::string captures = RequestBreakpointLogs(false);
+    if (!captures.empty()) {
+        for (size_t start = 0; start < captures.size();) {
+            const auto end = captures.find('\n', start);
+            RunOutAppend(captures.substr(start, end - start));
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+    }
+    if (!out.empty()) RunOutAppend(out);
+    if (!captures.empty()) {
+        if (!out.empty()) out.push_back('\n');
+        out += captures;
+    }
+    lua_pushlstring(Ls, out.data(), out.size());
+    return 1;
+}
+
+inline int Lua_ClearLogBuffer(lua_State* Ls) {
+    size_t n = LogPoolClear();
+    RequestBreakpointLogs(true);
+    lua_pushinteger(Ls, (lua_Integer)n);
+    return 1;
+}
+
+// ---------- Lua：luaMenu / luaMultiMenu / prompt（阻塞式悬浮菜单）----------
+// 这三个 API 会把**当前脚本线程**占住，直到用户在悬浮窗里选完/关掉。
+// 等待期间会临时释放 Lua 锁（hook 回调照常工作），但同一个引擎里不允许
+// 再跑第二个脚本（共享 lua_State）。
+inline int Lua_LuaMenu(lua_State* Ls) {
+    if (!lua_istable(Ls, 1))
+        return luaL_error(Ls, "luaMenu(options: table[, default[, title]]) -> number|nil");
+    int n = (int)lua_objlen(Ls, 1);
+    if (n <= 0) return luaL_error(Ls, "luaMenu: 选项不能为空");
+    std::string items = "[";
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(Ls, 1, i);
+        const char* sv = lua_tostring(Ls, -1);
+        if (i > 1) items.push_back(',');
+        items += "\"" + JsonEsc(sv ? sv : "") + "\"";
+        lua_pop(Ls, 1);
+    }
+    items += "]";
+    int def = (lua_isnumber(Ls, 2)) ? (int)lua_tointeger(Ls, 2) : 0;
+    const char* title = lua_isstring(Ls, 3) ? lua_tostring(Ls, 3) : "";
+    std::string req = "{\"kind\":\"menu\",\"multi\":false,\"title\":\"" +
+                      JsonEsc(title) + "\",\"default\":" + std::to_string(def) +
+                      ",\"items\":" + items + "}";
+    FlushDrawBatch();   // 等用户选择前，先把这一帧画出来
+    char buf[4096];
+    int rc;
+    {
+        LuaUiUnlock unlock;
+        AgentScriptPause(1);
+        rc = AgentUiRequest(req.c_str(), buf, (int)sizeof(buf));
+        AgentScriptPause(-1);
+    }
+    if (rc == -2) return luaL_error(Ls, "脚本已被用户强制结束");
+    if (rc != 0) {
+        RunOutAppend("[luaMenu] 未连接悬浮窗（先在 App 里连接 SO 通道），已返回 nil");
+        lua_pushnil(Ls);
+        return 1;
+    }
+    std::string resp(buf);
+    if (JsonIntField(resp, "cancel", 0) != 0) { lua_pushnil(Ls); return 1; }
+    int sel = JsonIntField(resp, "sel", 0);
+    if (sel <= 0) { lua_pushnil(Ls); return 1; }
+    lua_pushinteger(Ls, sel);
+    return 1;
+}
+
+inline int Lua_LuaMultiMenu(lua_State* Ls) {
+    if (!lua_istable(Ls, 1))
+        return luaL_error(Ls, "luaMultiMenu(options: table[, title]) -> table|nil");
+    int n = (int)lua_objlen(Ls, 1);
+    if (n <= 0) return luaL_error(Ls, "luaMultiMenu: 选项不能为空");
+    std::string items = "[";
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(Ls, 1, i);
+        const char* sv = lua_tostring(Ls, -1);
+        if (i > 1) items.push_back(',');
+        items += "\"" + JsonEsc(sv ? sv : "") + "\"";
+        lua_pop(Ls, 1);
+    }
+    items += "]";
+    const char* title = lua_isstring(Ls, 2) ? lua_tostring(Ls, 2) : "";
+    std::string req = "{\"kind\":\"menu\",\"multi\":true,\"title\":\"" +
+                      JsonEsc(title) + "\",\"items\":" + items + "}";
+    FlushDrawBatch();
+    char buf[4096];
+    int rc;
+    {
+        LuaUiUnlock unlock;
+        AgentScriptPause(1);
+        rc = AgentUiRequest(req.c_str(), buf, (int)sizeof(buf));
+        AgentScriptPause(-1);
+    }
+    if (rc == -2) return luaL_error(Ls, "脚本已被用户强制结束");
+    if (rc != 0) {
+        RunOutAppend("[luaMultiMenu] 未连接悬浮窗，已返回 nil");
+        lua_pushnil(Ls);
+        return 1;
+    }
+    std::string resp(buf);
+    if (JsonIntField(resp, "cancel", 0) != 0) { lua_pushnil(Ls); return 1; }
+    std::vector<std::string> sel;
+    JsonStringArray(resp, "sel", &sel);      // ["1","3"]
+    lua_newtable(Ls);
+    for (const auto& sv : sel) {
+        int idx = atoi(sv.c_str());
+        if (idx > 0) {
+            lua_pushboolean(Ls, 1);
+            lua_rawseti(Ls, -2, idx);
+        }
+    }
+    return 1;
+}
+
+inline int Lua_Prompt(lua_State* Ls) {
+    // GG 风格：prompt({"名字1","名字2"}, {"默认1","默认2"}, {"text","number"})
+    if (!lua_istable(Ls, 1))
+        return luaL_error(Ls, "prompt(names: table[, defaults[, types]]) -> table|nil");
+    int n = (int)lua_objlen(Ls, 1);
+    if (n <= 0) return luaL_error(Ls, "prompt: 字段不能为空");
+    std::string items = "[";
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(Ls, 1, i);
+        const char* nm = lua_tostring(Ls, -1);
+        std::string name = nm ? nm : "";
+        lua_pop(Ls, 1);
+        std::string def, typ = "text";
+        if (lua_istable(Ls, 2)) {
+            lua_rawgeti(Ls, 2, i);
+            const char* dv = lua_tostring(Ls, -1);
+            if (dv) def = dv;
+            lua_pop(Ls, 1);
+        }
+        if (lua_istable(Ls, 3)) {
+            lua_rawgeti(Ls, 3, i);
+            const char* tv = lua_tostring(Ls, -1);
+            if (tv) typ = tv;
+            lua_pop(Ls, 1);
+        }
+        if (i > 1) items.push_back(',');
+        items += "{\"name\":\"" + JsonEsc(name) + "\",\"default\":\"" +
+                 JsonEsc(def) + "\",\"type\":\"" + JsonEsc(typ) + "\"}";
+    }
+    items += "]";
+    std::string req = "{\"kind\":\"prompt\",\"title\":\"\",\"items\":" + items + "}";
+    FlushDrawBatch();
+    char buf[8192];
+    int rc;
+    {
+        LuaUiUnlock unlock;
+        AgentScriptPause(1);
+        rc = AgentUiRequest(req.c_str(), buf, (int)sizeof(buf));
+        AgentScriptPause(-1);
+    }
+    if (rc == -2) return luaL_error(Ls, "脚本已被用户强制结束");
+    if (rc != 0) {
+        RunOutAppend("[prompt] 未连接悬浮窗，已返回 nil");
+        lua_pushnil(Ls);
+        return 1;
+    }
+    std::string resp(buf);
+    if (JsonIntField(resp, "cancel", 0) != 0) { lua_pushnil(Ls); return 1; }
+    std::vector<std::string> vals;
+    JsonStringArray(resp, "values", &vals);
+    lua_newtable(Ls);
+    for (int i = 0; i < (int)vals.size(); ++i) {
+        lua_pushstring(Ls, vals[i].c_str());
+        lua_rawseti(Ls, -2, i + 1);
+    }
+    return 1;
 }
 
 // ---------- Lua：getBase（通过 xdl_iterate_phdr）----------
@@ -588,7 +1568,7 @@ inline int Lua_GetBase(lua_State* Ls) {
     return 1;
 }
 
-// clearbase([name])：清空模块基址缓存（目标重新加载/卸载模块后调用）。
+// clearBase([name])：清空模块基址缓存（目标重新加载/卸载模块后调用）。
 inline int Lua_ClearBase(lua_State* Ls) {
     if (lua_gettop(Ls) >= 1 && lua_isstring(Ls, 1)) {
         g_baseCache.erase(lua_tostring(Ls, 1));
@@ -599,25 +1579,25 @@ inline int Lua_ClearBase(lua_State* Ls) {
     return 1;
 }
 
-// ---------- Lua：hookCPU（DobbyInstrument，入口回调，原函数照常执行）----------
+// ---------- Lua：hookCpu（DobbyInstrument，入口回调，原函数照常执行）----------
 inline int Lua_Hook(lua_State* Ls) {
     // 显式检查参数个数：Lua 的 luaL_check* 对"多传参数"是静默忽略的，
     // 这里改成报错，避免用户以为某个参数生效了。
     int nargs = lua_gettop(Ls);
     if (nargs != 2) {
         return luaL_error(Ls,
-            "hookCPU(addr, function) 需要 2 个参数，实际给了 %d 个", nargs);
+            "hookCpu(addr, function) 需要 2 个参数，实际给了 %d 个", nargs);
     }
     if (!lua_isnumber(Ls, 1)) {
-        return luaL_error(Ls, "hookCPU 第 1 个参数 addr 必须是数字（函数地址）");
+        return luaL_error(Ls, "hookCpu 第 1 个参数 addr 必须是数字（函数地址）");
     }
     uintptr_t addr = UntagAddr((uintptr_t)luaL_checkinteger(Ls, 1));
     if (addr == 0) {
-        return luaL_error(Ls, "hookCPU: addr 不能为 0");
+        return luaL_error(Ls, "hookCpu: addr 不能为 0");
     }
     if (!AddrInExecMapping(addr)) {
         return luaL_error(Ls,
-            "hookCPU: %s 不在可执行映射里（是不是漏了 getBase？）",
+            "hookCpu: %s 不在可执行映射里（是不是漏了 getBase？）",
             HexStr(addr).c_str());
     }
     // P0-2：同地址重复安装显式拒绝（旧实现会覆盖 registry ref 造成泄漏，
@@ -625,7 +1605,7 @@ inline int Lua_Hook(lua_State* Ls) {
     if (g_luaCallbacks.count(addr) || g_hookAddrs.count(addr)) {
         const char* mode = g_luaCallbacks.count(addr) ? "instrument" : "replace";
         return luaL_error(Ls,
-            "hookCPU: %s 已被 hook（mode=%s）。先 h:remove() 或 removehook(addr) 再装",
+            "hookCpu: %s 已被 hook（mode=%s）。先 h:remove() 或 removeHook(addr) 再装",
             HexStr(addr).c_str(), mode);
     }
     luaL_checktype(Ls, 2, LUA_TFUNCTION);
@@ -636,7 +1616,7 @@ inline int Lua_Hook(lua_State* Ls) {
         luaL_unref(Ls, LUA_REGISTRYINDEX, ref);
         g_luaCallbacks.erase(addr);
         return luaL_error(Ls,
-            "hookCPU: DobbyInstrument 失败(返回值 %d)，目标地址 %s",
+            "hookCpu: DobbyInstrument 失败(返回值 %d)，目标地址 %s",
             ret, HexStr(addr).c_str());
     }
     g_hookCounts[addr] = 0;
@@ -691,8 +1671,8 @@ inline int Lua_HookCallOriginal(lua_State* Ls) {
     if (fn == 0) {
         return luaL_error(Ls,
             "call_original: 没有可用的原始函数跳板。"
-            "hookfunc(addr, function) 是 instrument 模式，原函数会自动执行，不需要它；"
-            "只有 hookfunc(addr, 替换地址) 才有跳板。");
+            "hookFunc(addr, function) 是 instrument 模式，原函数会自动执行，不需要它；"
+            "只有 hookFunc(addr, 替换地址) 才有跳板。");
     }
     // h:call_original(a, b) 的栈布局是 [self, a, b]；跳过 self 那个 table。
     int base = 0;
@@ -762,12 +1742,12 @@ inline void PushHookHandle(lua_State* Ls, uintptr_t addr, uintptr_t orig,
     lua_settable(Ls, -3);
 }
 
-// ---------- Lua：hookfunc ----------
+// ---------- Lua：hookFunc ----------
 // 两种模式：
-//   1) hookfunc(addr, function)     -> DobbyInstrument（**推荐**）：函数入口执行你的
+//   1) hookFunc(addr, function)     -> DobbyInstrument（**推荐**）：函数入口执行你的
 //      Lua，然后原函数照常执行；回调签名 function(regs, addr)。
 //      不会破坏原逻辑，不需要手写 shellcode/跳板。
-//   2) hookfunc(addr, 替换地址:number) -> DobbyHook（高级）：把目标函数整体替换成
+//   2) hookFunc(addr, 替换地址:number) -> DobbyHook（高级）：把目标函数整体替换成
 //      给的 native 地址；返回句柄可 :call_original(...) 调原函数。
 // 两种都返回 table 句柄（见 PushHookHandle），而不是裸 number。
 // 生成 replace 计数跳板（arm64 机器码，~40B）：
@@ -809,18 +1789,18 @@ inline int Lua_HookReplace(lua_State* Ls) {
     int nargs = lua_gettop(Ls);
     if (nargs != 2) {
         return luaL_error(Ls,
-            "hookfunc(addr, function|替换地址) 需要 2 个参数，实际给了 %d 个", nargs);
+            "hookFunc(addr, function|替换地址) 需要 2 个参数，实际给了 %d 个", nargs);
     }
     if (!lua_isnumber(Ls, 1)) {
-        return luaL_error(Ls, "hookfunc 第 1 个参数 addr 必须是数字（目标函数地址）");
+        return luaL_error(Ls, "hookFunc 第 1 个参数 addr 必须是数字（目标函数地址）");
     }
     uintptr_t target = UntagAddr((uintptr_t)luaL_checkinteger(Ls, 1));
     if (target == 0) {
-        return luaL_error(Ls, "hookfunc: 目标地址 addr 不能为 0");
+        return luaL_error(Ls, "hookFunc: 目标地址 addr 不能为 0");
     }
     if (!AddrInExecMapping(target)) {
         return luaL_error(Ls,
-            "hookfunc: 目标 %s 不在可执行映射里（是不是漏了 getBase？）",
+            "hookFunc: 目标 %s 不在可执行映射里（是不是漏了 getBase？）",
             HexStr(target).c_str());
     }
 
@@ -830,7 +1810,7 @@ inline int Lua_HookReplace(lua_State* Ls) {
         auto it = g_hookCounts.find(target);
         int hits = (it == g_hookCounts.end()) ? 0 : it->second;
         return luaL_error(Ls,
-            "hookfunc: %s 已被 hook（mode=%s, hits=%d）。先 h:remove()/removehook(addr) 再装",
+            "hookFunc: %s 已被 hook（mode=%s, hits=%d）。先 h:remove()/removeHook(addr) 再装",
             HexStr(target).c_str(), mode, hits);
     }
 
@@ -843,7 +1823,7 @@ inline int Lua_HookReplace(lua_State* Ls) {
             luaL_unref(Ls, LUA_REGISTRYINDEX, ref);
             g_luaCallbacks.erase(target);
             return luaL_error(Ls,
-                "hookfunc: 安装 instrument 失败(返回值 %d)，地址 %s",
+                "hookFunc: 安装 instrument 失败(返回值 %d)，地址 %s",
                 ret, HexStr(target).c_str());
         }
         g_hookCounts[target] = 0;
@@ -856,13 +1836,13 @@ inline int Lua_HookReplace(lua_State* Ls) {
         uintptr_t replace = UntagAddr((uintptr_t)luaL_checkinteger(Ls, 2));
         if (replace == 0) {
             return luaL_error(Ls,
-                "hookfunc: 替换地址不能是 0（这会把函数入口改成跳到 0，目标一旦调用就崩）。"
+                "hookFunc: 替换地址不能是 0（这会把函数入口改成跳到 0，目标一旦调用就崩）。"
                 "如果在入口插逻辑，请传 Lua function："
-                "hookfunc(addr, function(regs, addr) ... end)");
+                "hookFunc(addr, function(regs, addr) ... end)");
         }
         if (!AddrInExecMapping(replace)) {
             return luaL_error(Ls,
-                "hookfunc: 替换地址 %s 不在可执行映射里（是否忘了 ffi.cast？）",
+                "hookFunc: 替换地址 %s 不在可执行映射里（是否忘了 ffi.cast？）",
                 HexStr(replace).c_str());
         }
         // replace 模式也带命中计数：用计数跳板包一层
@@ -870,14 +1850,14 @@ inline int Lua_HookReplace(lua_State* Ls) {
         void* counter_page = mmap(nullptr, (size_t)ps, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (counter_page == MAP_FAILED) {
-            return luaL_error(Ls, "hookfunc: 分配计数器失败");
+            return luaL_error(Ls, "hookFunc: 分配计数器失败");
         }
         memset(counter_page, 0, (size_t)ps);
         uintptr_t counter_addr = (uintptr_t)counter_page;
         void* thunk = MakeReplaceThunk(counter_addr, replace);
         if (!thunk) {
             munmap(counter_page, (size_t)ps);
-            return luaL_error(Ls, "hookfunc: 生成 replace 计数跳板失败");
+            return luaL_error(Ls, "hookFunc: 生成 replace 计数跳板失败");
         }
         void* trampoline = nullptr;
         int ret = DobbyHook((void*)target, thunk, &trampoline);
@@ -885,7 +1865,7 @@ inline int Lua_HookReplace(lua_State* Ls) {
             munmap(counter_page, (size_t)ps);
             munmap(thunk, (size_t)ps);
             return luaL_error(Ls,
-                "hookfunc: DobbyHook 失败(返回值 %d)，目标 %s",
+                "hookFunc: DobbyHook 失败(返回值 %d)，目标 %s",
                 ret, HexStr(target).c_str());
         }
         g_hookAddrs.insert(target);
@@ -896,11 +1876,11 @@ inline int Lua_HookReplace(lua_State* Ls) {
     }
 
     return luaL_error(Ls,
-        "hookfunc 第 2 个参数必须是 Lua function 或可执行地址(number)，实际是 %s",
+        "hookFunc 第 2 个参数必须是 Lua function 或可执行地址(number)，实际是 %s",
         luaL_typename(Ls, 2));
 }
 
-// ---------- Lua：removehook ----------
+// ---------- Lua：removeHook ----------
 inline int Lua_HookUnhook(lua_State* Ls) {
     uintptr_t addr = UntagAddr((uintptr_t)luaL_checkinteger(Ls, 1));
     int ret = DobbyDestroy((void*)addr);
@@ -915,7 +1895,7 @@ inline int Lua_HookUnhook(lua_State* Ls) {
     return 1;
 }
 
-// ---------- Lua：remove_all_hook ----------
+// ---------- Lua：removeAllHook ----------
 inline int Lua_RemoveAllHooks(lua_State* Ls) {
     for (uintptr_t addr : g_hookAddrs) DobbyDestroy((void*)addr);
     for (auto& kv : g_replaceThunks) FreeReplaceThunk(kv.first);
@@ -978,7 +1958,23 @@ inline int Lua_CallOnMain(lua_State* Ls) {
     return 1;
 }
 
-// call_stats() -> { pending, done, last_err }
+// callStats() -> { pending, done, last_err }
+// 取消排队中的 call() 任务：id = 0 表示全部。
+inline int CancelCallTasks(int id) {
+    std::lock_guard<std::mutex> lk(g_mainCallMutex);
+    int n = 0;
+    for (auto it = g_mainCallRefs.begin(); it != g_mainCallRefs.end();) {
+        if (id == 0 || it->id == id) {
+            if (L) luaL_unref(L, LUA_REGISTRYINDEX, it->ref);
+            it = g_mainCallRefs.erase(it);
+            ++n;
+        } else {
+            ++it;
+        }
+    }
+    return n;
+}
+
 inline int Lua_CallStats(lua_State* Ls) {
     lua_newtable(Ls);
     auto seti = [&](const char* k, lua_Integer v) {
@@ -997,7 +1993,7 @@ inline int Lua_CallStats(lua_State* Ls) {
     return 1;
 }
 
-// call_done(id) -> true | false | nil,"pending"|"unknown id"
+// callDone(id) -> true | false | nil,"pending"|"unknown id"
 inline int Lua_CallDone(lua_State* Ls) {
     int id = (int)luaL_checkinteger(Ls, 1);
     CallResult r;
@@ -1032,14 +2028,14 @@ inline int Lua_CallDone(lua_State* Ls) {
     return 2;
 }
 
-// call_sync(fn, ...) -> 立即在当前线程执行并返回结果（不排队）。
+// callSync(fn, ...) -> 立即在当前线程执行并返回结果（不排队）。
 // 说明：run_lua 本身持有 Lua 锁，真正的"等待异步任务"会死锁；
-// 需要"立刻拿到结果"的场景用 call_sync，需要"延后执行"用 call()。
+// 需要"立刻拿到结果"的场景用 callSync，需要"延后执行"用 call()。
 inline int Lua_CallSync(lua_State* Ls) {
     int base = lua_gettop(Ls);
     if (base < 1 || !lua_isfunction(Ls, 1)) {
         lua_pushnil(Ls);
-        lua_pushstring(Ls, "call_sync 第一个参数必须是函数");
+        lua_pushstring(Ls, "callSync 第一个参数必须是函数");
         return 2;
     }
     lua_pushvalue(Ls, 1);
@@ -1058,9 +2054,10 @@ inline int Lua_CallSync(lua_State* Ls) {
 
 // ---------- Lua：msleep ----------
 inline int Lua_Msleep(lua_State* Ls) {
-    int ms = (int)luaL_checkinteger(Ls, 1);
-    if (ms < 0) ms = 0;
-    if (ms > 60000) ms = 60000;
+    // 帧循环常见写法：drawClear() + 画一堆 + msleep(16)。
+    // 睡之前把这一帧的绘制命令一次性提交给 App，否则要等脚本结束才显示。
+    FlushDrawBatch();
+    const auto ms = std::clamp<lua_Integer>(luaL_checkinteger(Ls, 1), 0, 60000);
     usleep((useconds_t)ms * 1000);
     return 0;
 }
@@ -1533,6 +2530,39 @@ inline bool PushU64Safe(lua_State* Ls, uint64_t v, const char* fn) {
     return false;
 }
 
+// ── nativeCall(addr, a1..a8) ────────────────────────────────────
+// 按「最多 8 个整数/指针参数」调用任意地址，返回 uint64（>2^53 退回十六进制字符串）。
+// 用途：il2cpp_* 这类只吃指针/整型的 C API（FFI 在 agent 里被限制，cdef/new 不可用）。
+// 不支持 float/double 参数；需要时用 codeAlloc 手写一段汇编。
+inline uint64_t ArgU64Raw(lua_State* Ls, int idx) {
+    switch (lua_type(Ls, idx)) {
+        case LUA_TNUMBER:        return (uint64_t)(int64_t)lua_tointegerx(Ls, idx, nullptr);
+        case LUA_TSTRING:        return (uint64_t)(uintptr_t)lua_tolstring(Ls, idx, nullptr);
+        case LUA_TLIGHTUSERDATA: return (uint64_t)(uintptr_t)lua_touserdata(Ls, idx);
+        case LUA_TBOOLEAN:       return lua_toboolean(Ls, idx) ? 1 : 0;
+        case LUA_TNIL:           return 0;
+        default:                 return (uint64_t)CheckAddr(Ls, idx);   // cdata 等
+    }
+}
+
+inline int Lua_NativeCall(lua_State* Ls) {
+    uintptr_t addr = UntagAddr(CheckAddr(Ls, 1));
+    if (!addr || addr < 0x1000) {
+        lua_pushnil(Ls);
+        lua_pushstring(Ls, "nativeCall: 地址无效");
+        return 2;
+    }
+    int n = lua_gettop(Ls) - 1;
+    if (n > 8) n = 8;
+    uint64_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < n; ++i) a[i] = ArgU64Raw(Ls, i + 2);
+    typedef uint64_t (*Fn8)(uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t, uint64_t, uint64_t, uint64_t);
+    uint64_t r = ((Fn8)(void*)addr)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    PushU64Safe(Ls, r, "nativeCall");
+    return 1;
+}
+
 inline int Lua_ReadByte(lua_State* Ls) {
     uintptr_t addr = UntagAddr(CheckAddr(Ls, 1));
     std::string why;
@@ -1631,12 +2661,6 @@ inline int Lua_ReadPtr(lua_State* Ls) {
     return 1;
 }
 
-// readPtrNum(addr) -> number：与 readPtr 现在**完全一致**（恒 number、剥 tag）。
-// 保留它只为兼容旧脚本；新脚本直接用 readPtr 即可。
-inline int Lua_ReadPtrNum(lua_State* Ls) {
-    return Lua_ReadPtr(Ls);
-}
-
 // 精确版本：始终返回 "0x..." 字符串。
 inline int Lua_ReadPtrHex(lua_State* Ls) {
     uintptr_t addr = UntagAddr(CheckAddr(Ls, 1));
@@ -1677,7 +2701,7 @@ inline int Lua_Untag(lua_State* Ls) {
 //   · LuaJIT 的 cdata 在 C 侧难以精确转换，Lua 侧用 cdata 整数运算反而精确；
 //   · 这三个函数没有 C 实现，但 api() 里仍列出（它们确实是全局 API）。
 
-// self_info() -> { pid, pkg, agent_base, hooks, hookcpu, hookfunc, hits, uptime_ms }
+// selfInfo() -> { pid, pkg, agent_base, hooks, hookcpu, hookFunc, hits, uptime_ms }
 // 外部 AI 反馈：getpid() 在 namespace 里可能查不到，且不知道 agent 自己加载在哪。
 inline int Lua_SelfInfo(lua_State* Ls) {
     lua_newtable(Ls);
@@ -1707,10 +2731,10 @@ inline int Lua_SelfInfo(lua_State* Ls) {
     sets("agent_base", HexStr64((uint64_t)base).c_str());
 
     size_t hookcpu = g_luaCallbacks.size();
-    size_t hookfunc = g_hookAddrs.size();
+    size_t hookFunc = g_hookAddrs.size();
     seti("hookcpu", (lua_Integer)hookcpu);
-    seti("hookfunc", (lua_Integer)hookfunc);
-    seti("hooks", (lua_Integer)(hookcpu + hookfunc));
+    seti("hookFunc", (lua_Integer)hookFunc);
+    seti("hooks", (lua_Integer)(hookcpu + hookFunc));
 
     uint64_t hits = 0;
     for (const auto& kv : g_hookCounts) hits += (uint64_t)kv.second;
@@ -1754,7 +2778,7 @@ inline int Lua_WhoAmI(lua_State* Ls) {
     return 1;
 }
 
-// hooks() / hook_list() -> 数组 { {addr, mode, hits, trampoline}, ... , count }
+// hooks() / hookList() -> 数组 { {addr, mode, hits, trampoline}, ... , count }
 // replace 模式下 hits 恒 0（Dobby 替换桩里无法计数）；instrument 才有命中统计。
 inline int Lua_Hooks(lua_State* Ls) {
     lua_newtable(Ls);
@@ -2004,6 +3028,8 @@ inline std::string RunScript(const std::string& script) {
     if (!lock.try_lock_for(std::chrono::milliseconds(500))) {
         return "[Lua] 引擎忙（可能卡在 hook 回调/兜底泵），本次未执行";
     }
+    // 先把挂起的 hook 样本回放掉，再执行用户脚本
+    DrainHookSamples();
     g_u64Warned = false;   // 每次脚本执行重置超过 2^53 的提示
 
     std::string code = script;
@@ -2034,6 +3060,11 @@ inline std::string RunScript(const std::string& script) {
 
     // P1-22：记录脚本执行的桥接层帧指针，nativeBacktrace 可由此拿到宿主 C 调用链。
     NativeBtScope btScope;
+    // 本次执行的即时输出缓冲：print / log 都写这里，随响应一次返回。
+    std::string runOut;
+    t_runOut = &runOut;
+    t_runOutTruncated = false;
+
     // P2-4：先按原文执行；失败再尝试全角→半角替换重试（避免替换误伤字符串字面量）。
     int rc = luaL_loadstring(L, script.c_str());
     if (rc == LUA_OK) {
@@ -2045,15 +3076,22 @@ inline std::string RunScript(const std::string& script) {
     std::string err;
     if (rc != LUA_OK) {
         const char* e = lua_tostring(L, -1);
-        err = e ? e : "未知错误";
+        err = e ? std::string(e).substr(0, 4096) : "未知错误";
         lua_pop(L, 1);
     }
 
-    // 日志统一由 GUI 轮询 lua_logs 获取（含 call 闭包等异步输出），
-    // 这里只返回成功 / 错误标记，避免与轮询结果重复。
+    // 输出 = 本次脚本的 print/log（顺序即执行顺序）；错误行放最前面。
+    t_runOut = nullptr;
+    // 脚本结束时把还没发出去的绘制命令补发掉（脚本没调 msleep 也能看到画面）。
+    FlushDrawBatch();
     std::string out;
-    if (!err.empty()) out = "[Lua 错误] " + err + "\n";
-    else if (rc == LUA_OK) out = "[Lua] 执行成功\n";
+    if (!err.empty()) {
+        out = "[Lua 错误] " + err + "\n" + runOut;
+    } else if (runOut.empty()) {
+        out = "[Lua] 执行成功（无输出）";
+    } else {
+        out = runOut;
+    }
     return out;
 }
 
@@ -2115,532 +3153,45 @@ inline int Lua_SetReg(lua_State* Ls) {
 }
 
 // ---------- Lua：api() / help()——自描述 ----------
-// api() 返回结构化的函数表（机器可读），help() 往日志里打印人类可读清单。
-struct LuaApiDoc {
-    const char* name;
-    const char* sig;
-    const char* ret;
-    const char* desc;
-    const char* example;
-};
-
-inline const std::vector<LuaApiDoc>& ApiDocs() {
-    static const std::vector<LuaApiDoc> kDocs = {
-        {"print", "print(...)", "nil",
-         "输出到调试日志（电脑端脚本模式/手机日志都能看到）",
-         "print(string.format(\"base=0x%x\", getBase(\"libxxx.so\")))"},
-        {"getBase", "getBase(name: string) -> number", "number",
-         "返回已加载模块的基址（number）；name 可写短名或全路径。"
-         "模块未加载/名字不对时返回 **0 且不缓存**（旧版会缓存 0）；"
-         "可用 clearbase(name) 清缓存后重查",
-         "local b = getBase(\"libtutorial.so\")"},
-        {"hookCPU", "hookCPU(addr: number, fn: function(regs, addr)) -> nil", "nil",
-         "在函数入口插入回调（DobbyInstrument）。回调第 1 个参数是寄存器上下文，"
-         "用 regsOf(regs) 读、setReg(regs, \"x0\", v) 写；第 2 个参数是函数地址。"
-         "原函数照常执行。**注意：回调运行在目标线程里，只写一行 call(runner)；"
-         "ffi.cast/循环/字符串拼接等会分配内存的操作放到 runner 里，否则容易闪退**",
-         "hookCPU(addr, function(regs, a) local r = regsOf(regs); print(r.x0) end)"},
-        {"hookfunc", "hookfunc(addr, fn: function|replaceAddr) -> handle", "handle",
-         "两种模式（返回的都是 handle 表，不是裸指针）："
-         "① hookfunc(addr, function(regs, addr)) = instrument（入口回调，原函数照常执行）；"
-         "只能观察/改寄存器，**不能改返回值**；"
-         "② hookfunc(addr, 原生地址) = replace（整体替换，可以改返回值）。"
-         "原生地址**可以直接用 ffi.cast 从 Lua 函数生成，不需要 NDK**："
-         "local cb = ffi.cast(\"int(*)(void)\", function() return 1 end)；"
-         "**必须把 cb 挂到全局防 GC**（_G.keep = cb），再传 tonumber(ffi.cast(\"uintptr_t\", cb))。"
-         "handle 字段：h.addr / h.orig(**Dobby trampoline，不是原函数入口；ffi.cast 后乱调会崩**，"
-         "h:remove() / h:hits()（**仅 instrument 计数；replace 恒 0**，因为替换桩里没有计数点） / "
-         "h:call_original(...)。h.orig 的同义字段是 h.trampoline",
-         "local h = hookfunc(addr, function(regs, a) print(\"hit\") end); print(h:hits())"},
-        {"removehook", "removehook(addr: number) -> boolean", "boolean",
-         "卸载指定地址的 hook（hookfunc 的 h:remove() 等价）", "removehook(addr)"},
-        {"remove_all_hook", "remove_all_hook() -> boolean", "boolean",
-         "卸载所有 Lua 层 hook。**不会卸载主线程泵**"
-         "（eglSwapBuffers/ALooper hook 是 call() 的机制，仍然工作）", "remove_all_hook()"},
-        {"call_stats", "call_stats() -> table", "table",
-         "返回 { pending, done, last_err }（call() 投递任务的状态）", "print(call_stats().pending)"},
-        {"call_done", "call_done(id) -> true|false,err|nil,reason", "boolean",
-         "查询 call() 任务是否完成及结果；未完成返回 nil,\"pending\"，未知 id 返回 nil,\"unknown id\"",
-         "local id = call(function() end); print(call_done(id))"},
-        {"call_sync", "call_sync(fn, ...) -> ...", "any",
-         "**立即在当前线程执行** fn 并返回其结果（不排队）。"
-         "需要\"马上拿到结果\"用 call_sync；需要\"延后到主线程\"用 call()",
-         "local v = call_sync(function(a) return a * 2 end, 21)"},
-        {"call", "call(fn) -> number", "number",
-         "把 fn 排队到 **eglSwapBuffers 渲染线程 / ALooper 主线程** 执行；"
-         "两者都没有动静（静默 300ms）时由**独立兜底线程**执行——"
-         "**兜底线程不是主线程**，不要在里面碰 JNI/UI（会崩）。"
-         "异步执行：**返回任务 id**（配合 call_done/call_stats 查询）；错误只写日志；"
-         "泵未就绪时任务静默丢失。回调里只写一行 call(runner)，runner 里自己 pcall。"
-         "**重要（锁语义）**：run_lua 执行期间全程持有 Lua 锁，泵线程拿不到锁，"
-         "所以在**同一个脚本内**用 while/msleep 等 call 的结果永远等不到（会一直 pending）；"
-         "结果只能在**下一个脚本**里读。",
-         "call(function() pcall(function() print(\"on pump\") end) end)"},
-        {"msleep", "msleep(ms: number) -> nil", "nil", "休眠指定毫秒", "msleep(100)"},
-        {"readByte", "readByte(addr) -> number", "number", "读 1 字节", ""},
-        {"readDword", "readDword(addr) -> number", "number", "读 4 字节（小端 uint32）",
-         "print(readDword(0x70B8D02D70))"},
-        {"readQword", "readQword(addr) -> number|string", "number|string",
-         "读 8 字节。<=2^53 返回 number，超过返回 \"0x...\" 字符串（避免 double 截断）；"
-         "精确读取用 readQwordHex", ""},
-        {"readFloat", "readFloat(addr) -> number", "number", "读 float", ""},
-        {"readDouble", "readDouble(addr) -> number", "number", "读 double", ""},
-        {"readPtr", "readPtr(addr) -> number|nil,err", "number",
-         "读指针（8 字节）并**始终返回 number**（类型统一，可直接算术/string.format/拼接）。"
-         "返回值会先剥掉 arm64 TBI 高位 tag（0xb4xxxx... → 0x0079xxxx...），"
-         "常见堆/对象指针剥完 tag 后都 <=2^53 因而不丢精度；极端值每脚本只提示一次。"
-         "需要带 tag 的原始位串用 readPtrHex()，需要 cdata 精确值用 u64(readPtrHex())。", ""},
-        {"readPtrHex", "readPtrHex(addr) -> string", "string",
-         "精确读 8 字节指针，返回 \"0x...\" 字符串（64 位不丢精度）。"
-         "注意：**返回的是带 TBI tag 的原始值**（如 0xb400007733f4cdb0）；"
-         "readDword/writeDword 等地址入口会自动剥离 tag，无需手动处理",
-         "local p = readPtrHex(0xb400007971cde630)"},
-        {"readQwordHex", "readQwordHex(addr) -> string", "string",
-         "精确读 8 字节整数，返回 \"0x...\" 字符串", ""},
-        {"readInt32", "readInt32(addr) -> number", "number",
-         "读**有符号** 32 位整数（readDword 是无符号；写 -88880 后 readDword 会得到 4294878416）",
-         "print(readInt32(addr))"},
-        {"readInt64", "readInt64(addr) -> number|string", "number|string",
-         "读**有符号** 64 位整数；超过 2^53 返回 \"0x...\" 原始位串（需要无符号用 readQwordHex）", ""},
-        {"readBytes", "readBytes(addr, len) -> string", "string",
-         "读一段内存为字符串；len 上限 65536（超过返回 nil,原因，不静默截断）", ""},
-        {"readString", "readString(addr, maxlen?) -> string", "string",
-         "读 C 字符串；maxlen 上限 65536（超过返回 nil,原因）", ""},
-        {"hexOf", "hexOf(x) -> string", "string",
-         "把 number / 字符串 / lightuserdata / cdata 统一格式化成 \"0x...\"",
-         "print(hexOf(self_info().agent_base))"},
-        {"ptrOf", "ptrOf(x) -> cdata<void*>", "cdata",
-         "把 \"0x...\" 转成 cdata<void*>，可直接 ffi.cast / 解引用",
-         "local p = ptrOf(\"0xb400007971cde630\")"},
-        {"untag", "untag(x) -> string", "string",
-         "去掉 arm64 TBI 高位 tag，返回 \"0x...\"（readPtrHex 返回的是**带 tag 原始值**；"
-         "read/write/hook 等地址入口已自动剥离 tag，一般不需要手动调用）",
-         "print(untag(\"0xb400007733f4cdb0\")) --> 0x7733f4cdb0"},
-        {"u64", "u64(x: string|number) -> cdata<uint64_t>", "cdata",
-         "把 \"0x...\" 转成 64 位精确整数（cdata），超过 2^53 也不丢精度；"
-         "可直接用于 ffi.cast(\"void*\", u64(\"0x...\"))",
-         "local p = ffi.cast(\"void*\", u64(\"0xb400007971cde630\"))"},
-        {"whoami", "whoami() -> string", "string",
-         "一行摘要：pid/pkg/base/hooks/instance（多进程并存时确认\"我连的是谁\"）",
-         "print(whoami())"},
-        {"hooks", "hooks() -> array", "array",
-         "列出所有已安装 hook：{addr, mode(\"instrument\"/\"replace\"), hits, trampoline}；"
-         "数组部分 = 列表（#h == 数量），另有 count 字段。replace 的 hits 恒 0",
-         "for _, h in ipairs(hooks()) do print(hexOf(h.addr), h.mode, h.hits) end"},
-        {"hook_list", "hook_list() -> array", "array", "hooks() 的别名", ""},
-        {"self_info", "self_info() -> table", "table",
-         "返回 { pid, pkg, agent_base, hooks, hookcpu, hookfunc, hits, uptime_ms, instance_id }。"
-         "getpid() 在 namespace 里可能查不到进程时用它",
-         "local si = self_info(); print(si.pid, si.pkg, si.instance_id)"},
-        {"writeByte", "writeByte(addr, v) -> boolean", "boolean",
-         "写 1 字节；返回是否成功（未映射/不可写返回 false,原因）", ""},
-        {"writeDword", "writeDword(addr, v) -> boolean", "boolean",
-         "写 4 字节（小端）；返回是否成功", "local ok = writeDword(addr, 1000)"},
-        {"writeQword", "writeQword(addr, v) -> boolean", "boolean",
-         "写 8 字节（v 可为 \"0x...\" 字符串）；返回是否成功", ""},
-        {"writeFloat", "writeFloat(addr, v) -> boolean", "boolean",
-         "写 float；返回是否成功", ""},
-        {"writeDouble", "writeDouble(addr, v) -> boolean", "boolean",
-         "写 double；返回是否成功", ""},
-        {"writePtr", "writePtr(addr, ptr) -> boolean", "boolean",
-         "写指针（地址/字符串/cdata 均可）；返回是否成功", ""},
-        {"writeBytes", "writeBytes(addr, s) -> boolean", "boolean",
-         "写一段字节串；返回是否成功", ""},
-        {"writeString", "writeString(addr, s [, with_nul]) -> boolean", "boolean",
-         "写字符串；**默认不追加 NUL**（需要 NUL 终止传 true）；返回是否成功", ""},
-        {"clearbase", "clearbase([name]) -> boolean", "boolean",
-         "清空模块基址缓存（模块重载后 getBase 拿不到新基址时用）", "clearbase()"},
-        {"module_info", "module_info(name) -> table", "table",
-         "返回 { name, path, base, size, segments=[{name,perms,label,start,stop,prot,exec}] }；"
-         "name/perms 形如 \"r-x\"，label = text/data/rodata；"
-         "（每段也有 \"end\" 字段，但 end 是 Lua 保留字，要用 s[\"end\"]；建议用 stop）"
-         "segments 可直接作为 scan 的安全边界", "local mi = module_info(\"libtutorial.so\"); print(mi.base, mi.size)"},
-        {"symbols", "symbols(name, pattern?) -> array", "array",
-         "解析 .dynsym，返回**数组**（#r == 实际条数，每条 {name,offset,addr,size,type}）；"
-         "另有 count / truncated / symbols 字段（旧写法 r.symbols 仍可用）。"
-         "pattern 为名字子串过滤。最多返回 4000 条",
-         "for _, s in ipairs(symbols(\"libtutorial.so\", \"Step\").symbols) do print(s.name, hexOf(s.addr)) end"},
-        {"scan", "scan(name, hex, mask?) -> array", "array",
-         "在模块可读段内做带掩码的**内存字节序**扫描，返回**数组**（#r == 命中数，元素是地址）；"
-         "另有 count / addrs / truncated 字段（旧写法 r.addrs 仍可用）。"
-         "hex 支持 \"90 00 ?? 08\"，mask 用 FF=匹配 00=通配；"
-         "注意按内存原始字节序：小端机上 32 位指令 0x90000008 的字节是 08 00 00 90；"
-         "最多 4096 个命中",
-         "for _, a in ipairs(scan(\"libtutorial.so\", \"90000008\", \"FFFFFFFF\").addrs) do print(hexOf(a)) end"},
-        {"regsOf", "regsOf(regs) -> table", "table",
-         "把 hook 回调的寄存器上下文转成表：{x0..x28, sp, fp, lr}。"
-         "**没有 pc/pstate**（Dobby 的 RegisterContext 不含）；"
-         "要知道函数地址用回调第 2 个参数", ""},
-        {"setReg", "setReg(regs, name, value)", "nil",
-         "修改回调里的寄存器（name = x0..x28 / sp / fp / lr）", ""},
-        {"api", "api([name]) -> table", "table",
-         "返回本引擎的 API 说明表（含 sig/ret/desc/example）；传 name 只返回那一项",
-         "for _, f in ipairs(api().functions) do print(f.name, f.sig) end"},
-        {"help", "help() -> nil", "nil", "把 API 清单打印到调试日志（人类可读）", "help()"},
-        {"capabilities", "capabilities() -> table", "table",
-         "**能力自检**：一次输出架构/版本/api 数量/进程/ART 状态/各类 hook 可用性/数组与 ffi 限制/断点实现方式，"
-         "另附 limitations 数组。比翻文档更快知道它到底会什么。",
-         "local c = capabilities(); for k, v in pairs(c) do print(k, v) end"},
-        {"artHook", "artHook(class: string, method: string [, signature: string], fn) -> number|nil,err", "number",
-         "hook 一个 **Java/ART 方法**（LSPlant，运行期替换，不改 dex）。"
-         "回调 fn(ctx) 在调用该方法的 Java 线程上执行；ctx = {id, this=接收者对象或 nil, args={实际参数}, "
-         "signature=\"完整方法描述符\"（如 \"(Ljava/lang/String;)V\"）, retType=\"返回类型描述符\"（如 V/I/Ljava/lang/String;）}。"
-         "参数按类型自动转换：数字/Bool/String 直接是 Lua 值，其它对象是 userdata（tostring 会调 Java toString）。"
-         "**返回非 nil 就作为 Java 返回值**（按方法返回类型自动装箱）；返回 nil 表示透传：自动调用原方法并把结果返回。"
-         "signature 可省略（同名唯一时）；重载请传 JNI 描述符，如 \"(Ljava/lang/String;)V\"。"
-         "注意：回调里不要做重活（会卡住正在调用该方法的 Java 线程）；同一个 run_lua 执行期间 Lua 锁被占用，回调会被延后。",
-         "local id = artHook(\"java.lang.StringBuilder\", \"append\", \"(Ljava/lang/String;)Ljava/lang/StringBuilder;\", function(ctx) print(\"append:\", tostring(ctx.args[1])) end)"},
-        {"artUnhook", "artUnhook(id: number) -> boolean[,err]", "boolean",
-         "卸载 artHook 装上的 Java hook（LSPlant UnHook）。", "artUnhook(id)"},
-        {"artHooks", "artHooks() -> array", "array",
-         "列出当前所有 Java hook：{id, class, method, signature, mode}。", "for _, h in ipairs(artHooks()) do print(h.id, h.class, h.method) end"},
-        {"artVmState", "artVmState() -> string", "string",
-         "ART/JavaVM 诊断：init/vm/vmSource/currentThreadAttached/lastError；artHook 初始化失败时先看它。", "print(artVmState())"},
-        {"artStatus", "artStatus() -> string", "string",
-         "返回 ART hook 引擎状态（是否已初始化 LSPlant）。", "print(artStatus())"},
-        {"javaNew", "javaNew(class: string, signature: string, ...) -> userdata|nil,err", "userdata",
-         "构造一个 Java 对象（返回 userdata，可用 :call / :getField / :setField / tostring）。"
-         "signature 是构造方法描述符，如 \"()V\" / \"(I)V\" / \"(Ljava/lang/String;)V\"。"
-         "对象参数也可直接传别的 userdata / string / number；生命周期由 Lua GC 管理（__gc 释放 global ref）。",
-         "local ai = javaNew(\"java.util.concurrent.atomic.AtomicInteger\", \"(I)V\", 42); print(ai:call(\"get\", \"()I\"))"},
-        {"readPtrNum", "readPtrNum(addr) -> number|nil,err", "number",
-         "**与 readPtr 等价**（保留仅为兼容旧脚本）：恒返回 number、自动剥 TBI tag。", "local p = readPtrNum(addr)"},
-        {"readU8", "readU8(addr) -> number", "number", "读 1 字节无符号（0..255）；readByte 的同义。", "print(readU8(addr))"},
-        {"readI8", "readI8(addr) -> number", "number", "读 1 字节有符号（-128..127）。", "print(readI8(addr))"},
-        {"readU16", "readU16(addr) -> number", "number", "读 2 字节无符号（小端）。", "print(readU16(addr))"},
-        {"readI16", "readI16(addr) -> number", "number", "读 2 字节有符号（小端）。", "print(readI16(addr))"},
-        {"readU32", "readU32(addr) -> number", "number", "读 4 字节无符号（= readDword）。", "print(readU32(addr))"},
-        {"readI32", "readI32(addr) -> number", "number", "读 4 字节有符号（= readInt32）。", "print(readI32(addr))"},
-        {"readU64", "readU64(addr) -> number|string", "number|string", "读 8 字节无符号；超 2^53 返回十六进制字符串（= readQword）。", "print(readU64(addr))"},
-        {"readI64", "readI64(addr) -> number|string", "number|string", "读 8 字节有符号；超 2^53 返回原始位串（= readInt64）。", "print(readI64(addr))"},
-        {"readU64Num", "readU64Num(addr) -> number", "number", "读 8 字节无符号，**恒返回 number**（>2^53 有精度损失，每脚本提示一次）。", "print(readU64Num(addr))"},
-        {"readI64Num", "readI64Num(addr) -> number", "number", "读 8 字节有符号，**恒返回 number**（>2^53 有精度损失，每脚本提示一次）。", "print(readI64Num(addr))"},
-        {"verify", "verify(addr, hex[, mask]) -> true | false, offset, reason", "boolean",
-         "校验一段内存是否仍是期望字节（支持 ?? 通配）。用于确认 writeBytes 补丁在目标重启后是否还有效。",
-         "print(verify(addr, \"08000090\"))"},
-        {"maps", "maps() -> array", "array",
-         "返回 /proc/self/maps 解析结果：{start, stop, size, perms, path, read, write, exec}。",
-         "for _, m in ipairs(maps()) do if m.exec and m.path:find(\"libtutorial\") then print(hexOf(m.start)) end end"},
-        {"scanRange", "scanRange(start, stop, hex[, mask]) -> array", "array",
-         "在**任意可读区间**（堆/匿名段也行）按字节模式扫描；掩码 FF=匹配 00=通配，?? 也可；最多 4096 命中。"
-         "返回数组 + addrs/count/truncated。", "for _, a in ipairs(scanRange(m.start, m.stop, \"08000090\")) do print(hexOf(a)) end"},
-        {"symbol", "symbol(name[, module]) -> number|nil,err", "number",
-         "按名字查符号地址：先 dlsym 全局导出，再遍历已加载模块的 .dynsym；传 module 可限定模块。",
-         "print(hexOf(symbol(\"SSL_write\")))"},
-        {"dumpToFile", "dumpToFile(addr, len, path) -> true,bytes|nil,err", "boolean",
-         "把目标内存 dump 到文件（脱壳/抓包/导出样本）；path 需要目标进程可写。", "dumpToFile(addr, 0x1000, \"/data/local/tmp/dump.bin\")"},
-        {"dump", "dump(value[, depth]) -> lines", "number",
-         "结构化打印 Lua 值（table 递归、userdata 走 __tostring）到日志，depth 默认 2。", "dump({a=1,b={c=2}})"},
-        {"javaFields", "javaFields(obj[, includeSuper]) -> array", "array",
-         "列出一个 Java 对象的字段：{name, descriptor, value}；includeSuper=true 沿父类链。",
-         "for _, f in ipairs(javaFields(obj, true)) do print(f.name, f.descriptor, f.value) end"},
-        {"javaCallStatic", "javaCallStatic(class, method, signature, ...) -> value", "any",
-         "调用静态 Java 方法（class 用完整类名；signature 必填）。配合 javaNew/数组 API 解枚举。",
-         "print(javaCallStatic(\"java.lang.Class\", \"forName\", \"(Ljava/lang/String;)Ljava/lang/Class;\", \"java.lang.String\"))"},
-        {"artHookAll", "artHookAll(class, namePattern, fn) -> table|nil,err", "table",
-         "**批量 hook** 类里所有匹配 Lua 模式的方法（含同名重载）："
-         "返回 {[i]={id,method,signature}, count=N, errors={…}}，可对每项 artUnhook(id)。"
-         "namePattern 用 Lua 模式：精确 \"^append$\"、前缀 \"^get\"、全部 \".*\"；native/abstract 自动跳过。",
-         "local r = artHookAll(\"java.util.ArrayList\", \"^add$\", function(ctx) return nil end); print(r.count)"},
-        {"javaDump", "javaDump(obj[, maxDepth]) -> string", "string",
-         "**对象图 dump**：递归打印字段（含父类、静态字段），带深度/节点预算和环检测；"
-         "maxDepth 默认 2、上限 5。比 javaFields 更适合看嵌套对象状态。",
-         "print(javaDump(javaNew(\"java.util.ArrayList\", \"()V\")))"},
-        {"javaFindClass", "javaFindClass(name) -> userdata|nil,err", "userdata",
-         "**用应用 ClassLoader 查类**（Class.forName(name,false,appLoader)），能查到 App 自己的类；"
-         "失败给明确错误（不是静默 nil）。内部类用 $ 分隔。拿到 Class 后可配合 javaCallStatic/javaNew。"
-         "对比：javaCallStatic(\"java.lang.Class\",\"forName\",...) 只走 boot ClassLoader，查应用类必失败。",
-         "local c = javaFindClass(\"com.example.Foo\"); print(tostring(c))"},
-        {"javaString", "javaString(s) -> userdata(java.lang.String)", "userdata",
-         "把 Lua string 包成 **Java String 对象**（可继续 :call）。"
-         "因为 PushJavaValue 会把 String 自动转回 Lua string，所以想对字符串调 Java 方法必须显式包一层。",
-         "print(javaString(\"hello\"):call(\"getBytes\", \"()[B\"))"},
-        {"javaBox", "javaBox(v[, type]) -> userdata", "userdata",
-         "把 Lua number/boolean 包成**包装类对象**（Integer/Long/Double/Boolean…）；type 可显式给 I/J/F/D/Z/B/S/C。"
-         "用于 javaCallStatic/反射参数需要对象类型的场景。",
-         "print(javaBox(42, \"J\"):call(\"longValue\", \"()J\"))"},
-        {"javaValue", "javaValue(v) -> value", "any",
-         "把 Java 对象 userdata 还原成 Lua 原生值（String/包装类→string/number；其它→toString 文本）；"
-         "非 userdata 原样返回。与 javaString/javaBox 互逆。",
-         "print(javaValue(javaBox(7)))"},
-        {"javaGetStatic", "javaGetStatic(class, name, signature) -> value|nil,err", "any",
-         "**读静态字段**（getField 对 static 字段会失败；本函数据此补上）。signature 必填（如 \"I\" / \"Ljava/lang/String;\"）。",
-         "print(javaGetStatic(\"android.os.Build$VERSION\", \"SDK_INT\", \"I\"))"},
-        {"javaSetStatic", "javaSetStatic(class, name, signature, value) -> true|nil,err", "boolean",
-         "**写静态字段**（signature 必填；value 按 signature 转换）。",
-         "print(javaSetStatic(\"com.example.Foo\", \"FLAG\", \"I\", 1))"},
-        {"javaStackTrace", "javaStackTrace([maxDepth]) -> array|nil,err", "array",
-         "**回溯当前线程的 Java 调用栈**（Thread.currentThread().getStackTrace()）："
-         "每条 = {className, method, file, line, native, text}，返回表另附 count / text。"
-         "maxDepth 默认 64、上限 256。在 artHook 回调里调用最有意义（看是谁调了被 hook 的方法）；"
-         "run_lua 的脚本线程可能不是 Java 线程（栈可能为空）——需要原生栈时用 nativeBacktrace。",
-         "local st = javaStackTrace(20); for _, f in ipairs(st) do print(f.className, f.method, f.file, f.line) end"},
-        {"javaThreadStack", "javaThreadStack([tid][, maxDepth]) -> array|nil,err", "array",
-         "**回溯任意 Java 线程的栈**（Thread.getAllStackTraces()；Android 上 Thread.getId() == Linux tid）。"
-         "硬件断点命中行里的 tid 可直接传进来，补出「这条原生断点属于哪个 Java 调用链」。"
-         "tid 省略/0 = 当前线程；纯 native 线程（未被 ART Attach）返回 nil,err。"
-         "注意：会短暂挂起 ART 线程列表，别在热路径/高频轮询里调。",
-         "local st = javaThreadStack(5149, 16); for _, f in ipairs(st) do print(f.className, f.method, f.line) end"},
-        {"nativeBacktrace", "nativeBacktrace([maxDepth]) -> array|nil,err", "array",
-         "**回溯当前原生（C/C++/汇编）调用栈**，每条 = {addr, module, offset, symbol, src}；"
-         "src = fp（帧指针链）/ cb-lr（回调捕获的目标侧返回地址）/ unwind（.eh_frame 兜底）。"
-         "**⚠ 只能在普通脚本里调**：它会为每帧建 Lua 表（= 分配），在 hook 回调里调用会崩目标——"
-         "回调里请用 nativeBacktraceInto(buf)（不建表），抓到地址后再用 nativeFrame(addr) 符号化。"
-         "限制：LuaJIT 汇编帧没有展开信息，普通脚本里通常只有 3 帧左右且都是 agent 自身。",
-         "for i, f in ipairs(nativeBacktrace(16)) do print(i, f.module, '+0x' .. string.format('%x', f.offset), f.symbol) end"},
-        {"nativeBacktraceInto", "nativeBacktraceInto(buf[, maxDepth]) -> count|nil,err", "number",
-         "**回调里唯一推荐的原生栈入口**：只把返回地址写进你预分配的内存（buf[i] = 第 i 帧 uint64），"
-         "**不建 Lua 表、不分配**，所以能在 hookAfter/hookCPU 回调里安全用。"
-         "buf 至少 maxDepth*8 字节、必须可写（在进回调前用 ffi.new(\"uint64_t[64]\") 分配最稳）。"
-         "抓完后在回调外/下个脚本用 nativeFrame(addr) 做符号化。",
-         "local buf = ffi.new(\"uint64_t[64]\"); local n = nativeBacktraceInto(buf, 64); for i = 0, n - 1 do local f = nativeFrame(tonumber(buf[i])); print(i, f.module, f.symbol) end"},
-        {"nativeFrame", "nativeFrame(addr) -> {addr, module, offset, symbol}|nil,err", "table",
-         "把单个地址用 dladdr 解析成 {addr, module, offset, symbol}（普通脚本里调，可以分配）。"
-         "配合 nativeBacktraceInto 使用。", "local f = nativeFrame(0x789bd6189c); print(f.module, f.symbol)"},
-        {"hookAfter", "hookAfter(addr, fn) -> id|nil,err", "number",
-         "**函数返回后**回调（arm64 跳板）：fn(ctx) 里 ctx.args[1..8] 是进入时的 x0..x7（含 this/指针参数），"
-         "ctx.ret 是返回的 x0；return 一个 number 可改返回值。限制：≤8 个整数/指针参数、无栈参数、无 sret 大结构、浮点参数不支持。"
-         "适合 SSL_read 之后抄 buffer。", "local id = hookAfter(addr, function(c) print(\"ret\", c.ret, \"buf\", c.args[2]) end)"},
-        {"removeAfter", "removeAfter(id) -> boolean", "boolean", "卸载 hookAfter。", "removeAfter(id)"},
-        {"afterHooks", "afterHooks() -> array", "array", "列出 hookAfter：{id, target}。", "for _, h in ipairs(afterHooks()) do print(h.id, hexOf(h.target)) end"},
-
-    };
-    return kDocs;
-}
-
-inline void PushApiEntry(lua_State* Ls, const LuaApiDoc& d) {
-    lua_newtable(Ls);
-    const char* keys[] = {"name", "sig", "ret", "desc", "example"};
-    const char* vals[] = {d.name, d.sig, d.ret, d.desc, d.example};
-    for (int i = 0; i < 5; i++) {
-        lua_pushstring(Ls, keys[i]);
-        lua_pushstring(Ls, vals[i] ? vals[i] : "");
-        lua_settable(Ls, -3);
+// API 目录与说明由本地和 agent 共用。
+// ---------- Lua：kill(type, target) ----------
+//   type = "task"   : 取消排队中的 call() 任务（target = 任务 id，0 = 全部）
+//   type = "script" : 结束当前脚本（抛错收尾）
+//   type = "pid"    : 杀进程（target = pid；本进程直接退出）
+inline int Lua_Kill(lua_State* Ls) {
+    const char* type = luaL_checkstring(Ls, 1);
+    if (!strcmp(type, "task")) {
+        int id = (int)luaL_optinteger(Ls, 2, 0);
+        int n = 0;
+        {
+            std::lock_guard<std::recursive_timed_mutex> lk(g_luaMutex);
+            n = CancelCallTasks(id);
+        }
+        lua_pushboolean(Ls, 1);
+        lua_pushinteger(Ls, n);
+        return 2;
     }
-}
-
-// 给 api() 返回表用的 __tostring：一行摘要（函数名列表），方便 print(api())。
-inline int Lua_ApiToString(lua_State* Ls) {
-    const auto& docs = ApiDocs();
-    std::string s = "ATrace Lua API (" + std::to_string(docs.size()) + " 个函数): ";
-    for (size_t i = 0; i < docs.size(); i++) {
-        if (i) s += ", ";
-        s += docs[i].name;
+    if (!strcmp(type, "script")) {
+        return luaL_error(Ls, "脚本已被 kill(\"script\") 结束");
     }
-    s += "  —— 详情用 help() 或 api(\"函数名\")";
-    lua_pushstring(Ls, s.c_str());
-    return 1;
-}
-
-// 单条 api("name") 返回表的 __tostring：打印 签名 -> 返回值 + 说明。
-inline int Lua_ApiEntryToString(lua_State* Ls) {
-    if (!lua_istable(Ls, 1)) {
-        lua_pushstring(Ls, "api entry");
+    if (!strcmp(type, "pid")) {
+        int pid = (int)luaL_optinteger(Ls, 2, 0);
+        if (pid <= 0) return luaL_error(Ls, "kill(\"pid\", n): pid 必须 > 0");
+        if (pid == (int)getpid()) {
+            lua_pushboolean(Ls, 1);
+            _exit(0);
+        }
+        int rc = ::kill(pid, SIGKILL);
+        lua_pushboolean(Ls, rc == 0);
+        if (rc != 0) { lua_pushstring(Ls, strerror(errno)); return 2; }
         return 1;
     }
-    auto field = [&](const char* k) -> std::string {
-        lua_getfield(Ls, 1, k);
-        const char* s = lua_tostring(Ls, -1);
-        std::string v = s ? s : "";
-        lua_pop(Ls, 1);
-        return v;
-    };
-    std::string name = field("name");
-    std::string sig = field("sig");
-    std::string ret = field("ret");
-    std::string s = name + "  " + sig;
-    // sig 里一般已经写了 "-> handle"，避免重复追加
-    if (sig.find("->") == std::string::npos) s += " -> " + ret;
-    std::string desc = field("desc");
-    if (!desc.empty()) s += "  " + desc;
-    lua_pushstring(Ls, s.c_str());
-    return 1;
+    return luaL_error(Ls, "kill(type, target): type 只能是 task / script / pid");
 }
 
-// 外部 AI 反馈：70 个函数混成一坨，且 :call/:getField 等 userdata 方法根本没出现在 api() 里，
-// 只能靠猜（他因此绕去手解 DEX）。这里提供程序化可读的分组清单。
-inline const std::vector<std::pair<std::string, std::vector<std::string>>>& ApiGroups() {
-    static const std::vector<std::pair<std::string, std::vector<std::string>>> k = {
-        {"内存读写", {
-            "readByte","readDword","readQword","readFloat","readDouble","readPtr",
-            "readPtrHex","readPtrNum","readQwordHex","readInt32","readInt64",
-            "readBytes","readString","writeByte","writeDword","writeQword","writeFloat",
-            "writeDouble","writePtr","writeBytes","writeString","verify","dumpToFile","dump",
-            "untag","hexOf","ptrOf","u64",
-            "readU8","readI8","readU16","readI16","readU32","readI32",
-            "readU64","readI64","readU64Num","readI64Num"}},
-        {"模块/符号/扫描", {
-            "getBase","clearbase","module_info","symbols","scan","scanRange","maps","symbol"}},
-        {"Hook（native）", {
-            "hookCPU","hookfunc","removehook","remove_all_hook","hooks","hook_list",
-            "hookAfter","removeAfter","afterHooks"}},
-        {"Java/ART", {
-            "javaFindClass","javaNew","javaFields","javaCallStatic",
-            "artHook","artHookAll","artUnhook","artHooks","artStatus","artVmState",
-            "javaString","javaBox","javaValue","javaGetStatic","javaSetStatic",
-            "javaFindClass","javaDump"}},
-        {"调用栈", {
-            "javaStackTrace","javaThreadStack","nativeBacktrace","nativeBacktraceInto","nativeFrame"}},
-        {"异步/线程", {"call","call_stats","call_done","call_sync","msleep"}},
-        {"诊断/其它", {"api","help","capabilities","whoami","self_info","regsOf","setReg"}},
-    };
-    return k;
-}
+inline int Lua_Api(lua_State* Ls) { return LuaApiCatalog::Api(Ls, true, RunOutAppend); }
 
-inline const std::vector<std::pair<std::string, std::string>>& UserdataMethods() {
-    // Java 对象（userdata）上的方法：用冒号调用，例如 obj:call("getName","()Ljava/lang/String;")
-    static const std::vector<std::pair<std::string, std::string>> k = {
-        {"obj:call(method, signature, ...)", "调用实例方法（signature 必填，JNI 描述符）"},
-        {"obj:getField(name, signature)", "读实例字段（signature 必填，如 \"I\" / \"Ljava/lang/String;\"）"},
-        {"obj:setField(name, signature, value)", "写实例字段（signature 必填）"},
-        {"obj:className()", "返回类名"},
-        {"obj:isArray()", "是否 Java 数组"},
-        {"obj:len()", "数组长度（非数组返回 0）"},
-        {"obj:get(i)", "数组取元素（1 起）"},
-        {"obj[i]", "数组下标语法糖（1 起；*不是* Lua 的 # 长度）"},
-        {"tostring(obj)", "调用 Java toString()"},
-    };
-    return k;
-}
-
-inline int Lua_Api(lua_State* Ls) {    const auto& docs = ApiDocs();
-    if (lua_gettop(Ls) >= 1 && lua_isstring(Ls, 1)) {
-        std::string want = lua_tostring(Ls, 1);
-        for (const auto& d : docs) {
-            if (want == d.name) {
-                PushApiEntry(Ls, d);
-                // 单条查询也挂 __tostring，print(api("hookfunc")) 直接可读
-                lua_newtable(Ls);
-                lua_pushstring(Ls, "__tostring");
-                lua_pushcfunction(Ls, Lua_ApiEntryToString);
-                lua_settable(Ls, -3);
-                lua_setmetatable(Ls, -2);
-                return 1;
-            }
-        }
-        return luaL_error(Ls, "api: 没有名为 '%s' 的函数（用 api() 看全部）", want.c_str());
-    }
-    lua_newtable(Ls);
-    lua_pushstring(Ls, "engine");
-    lua_pushstring(Ls, "ATrace LuaJIT (Dobby)");
-    lua_settable(Ls, -3);
-    lua_pushstring(Ls, "notes");
-    lua_newtable(Ls);
-    const char* notes[] = {
-        "这是 LuaJIT：ffi / bit / io / os / package 都可用；"
-        "ffi.load(\"libxxx.so\") 能直接调用系统库（不需要编译扩展）",
-        "hookCPU/hookfunc 的回调运行在目标线程：只读寄存器/读内存；"
-        "ffi、循环、字符串拼接都会分配内存，一律用 call(function() ... end) 投递执行",
-        "回调拿到的是 regs（x0-x28/sp/fp/lr），**没有 pc**；要知道函数地址用回调第 2 个参数",
-        "read*/write* 会先查 /proc/self/maps：非法地址返回 nil,原因（不会崩进程）；"
-        "地址参数支持 number / \"0x...\" / lightuserdata / cdata",
-        "arm64 堆指针带 TBI tag（高 8 位，如 0xb4...）；read/write/hook 的地址入口"
-        "会自动剥离 tag，readPtrHex 返回原始带 tag 值（需要时用 untag()）",
-        "Lua 状态在目标进程内**持久**：_G 跨 run_lua 保留；只有重新注入/新 agent 才重置",
-        "call() 异步且无回执；可能跑在兜底线程（不是主线程），别在里面碰 JNI/UI",
-        "**call() 锁语义**：run_lua 期间全程持锁，泵线程拿不到锁，"
-        "所以同一个脚本内等不到 call 的结果；只能在下一个脚本里用 call_done/call_stats 读",
-        "msleep() 在脚本/回调里会一直持锁，会拖住泵；不要用它轮询 call 结果",
-        "scan()/symbols() 返回的是**数组**（#r 就是命中数），另有 count/addrs(symbols) 字段；"
-        "scan 按**内存原始字节序**匹配（小端机上 32 位指令要倒着写）",
-        "hooks()/hook_list() 可列出所有 hook（addr/mode/hits/trampoline）；"
-        "replace 模式的 hits 恒 0（仅 instrument 计数）",
-        "remove_all_hook() 只卸 Lua 层 hook，不会卸 call() 的主线程泵",
-        "日志最多保留最近 3000 条（绝对序号不倒退）；API 清单用 api() / help() 查",
-        "**回调里 ffi.C.* 也会被硬报错拦住**（LuaJIT 的 ffi.C 成员以前拦不住、调用会直接崩；"
-        "已修）。唯一逃生舱是 _G.__atrace_ffi_raw（后果自负）；"
-        "回调里要做重活请用 call()/call_sync() 投递",
-        "**nativeBacktrace() 会建 Lua 表 = 分配，只能在普通脚本里调**；hook 回调里必须用 "
-        "nativeBacktraceInto(预分配 buf)（不建表），再用 nativeFrame(addr) 符号化",
-    };
-    const int nNotes = (int)(sizeof(notes) / sizeof(notes[0]));
-    for (int i = 0; i < nNotes; i++) {
-        lua_pushinteger(Ls, i + 1);
-        lua_pushstring(Ls, notes[i]);
-        lua_settable(Ls, -3);
-    }
-    lua_settable(Ls, -3);
-    lua_pushstring(Ls, "functions");
-    lua_newtable(Ls);
-    for (size_t i = 0; i < docs.size(); i++) {
-        PushApiEntry(Ls, docs[i]);
-        lua_rawseti(Ls, -2, (lua_Integer)(i + 1));
-    }
-    lua_settable(Ls, -3);
-    lua_pushstring(Ls, "groups");
-    lua_newtable(Ls);
-    {
-        std::vector<std::string> assigned;
-        auto push_group = [&](const char* g, const std::vector<std::string>& names) {
-            lua_pushstring(Ls, g);
-            lua_newtable(Ls);
-            int k = 0;
-            for (const auto& nm : names) { lua_pushstring(Ls, nm.c_str()); lua_rawseti(Ls, -2, ++k); }
-            lua_settable(Ls, -3);
-            assigned.insert(assigned.end(), names.begin(), names.end());
-        };
-        for (const auto& grp : ApiGroups()) push_group(grp.first.c_str(), grp.second);
-        // 没归组的自动进"其它"（新增函数不会漏）
-        std::vector<std::string> others;
-        for (const auto& d : docs) {
-            bool found = false;
-            for (const auto& a2 : assigned) if (a2 == d.name) { found = true; break; }
-            if (!found) others.push_back(d.name);
-        }
-        if (!others.empty()) push_group("其它", others);
-    }
-    lua_settable(Ls, -3);
-    lua_pushstring(Ls, "userdata_methods");
-    lua_newtable(Ls);
-    {
-        int k = 0;
-        for (const auto& u : UserdataMethods()) {
-            lua_newtable(Ls);
-            lua_pushstring(Ls, "sig");  lua_pushstring(Ls, u.first.c_str());  lua_settable(Ls, -3);
-            lua_pushstring(Ls, "desc"); lua_pushstring(Ls, u.second.c_str()); lua_settable(Ls, -3);
-            lua_rawseti(Ls, -2, ++k);
-        }
-    }
-    lua_settable(Ls, -3);
-    // 给返回表挂 __tostring：print(api()) 输出一行可读摘要，
-    // 而不是空行（旧 print 不认 table）或整张表的转储。
-    lua_newtable(Ls);
-    lua_pushstring(Ls, "__tostring");
-    lua_pushcfunction(Ls, Lua_ApiToString);
-    lua_settable(Ls, -3);
-    lua_setmetatable(Ls, -2);
-    return 1;
-}
-
-inline int Lua_Help(lua_State* Ls) {
-    const auto& docs = ApiDocs();
-    PushLog("===== ATrace Lua API（LuaJIT + Dobby）=====");
-    for (const auto& d : docs) {
-        // sig 里通常已经写了 "-> ret"，避免出现 "handle -> handle"
-        std::string line = std::string("[Lua] ") + d.name + "  " + d.sig;
-        if (std::string(d.sig).find("->") == std::string::npos) {
-            line += std::string(" -> ") + d.ret;
-        }
-        line += std::string("  ") + d.desc;
-        PushLog(line);
-    }
-    PushLog("[Lua] ---- 按用途分组（也可读 api().groups）----");
-    for (const auto& grp : ApiGroups()) {
-        std::string line = "[Lua] " + grp.first + ": ";
-        for (size_t i = 0; i < grp.second.size(); ++i) {
-            if (i) line += ", ";
-            line += grp.second[i];
-        }
-        PushLog(line);
-    }
-    PushLog("[Lua] ---- userdata（Java 对象）方法（也可读 api().userdata_methods）----");
-    for (const auto& u : UserdataMethods()) {
-        PushLog("[Lua] " + u.first + "  —  " + u.second);
-    }
-    PushLog("[Lua] 提示：api() 返回结构化表；api(\"hookfunc\") 查单个函数");
-    return 0;
-}
-
+inline int Lua_Help(lua_State* Ls) { return LuaApiCatalog::Help(Ls, true, RunOutAppend); }
 
 // ---------- ArtHook（Lua 层 Java/ART hook，基于 LSPlant）----------
 // 回调里拿到的是目标 Java 线程；这里会把 Java 参数转成 Lua 值，
@@ -3728,62 +4279,48 @@ inline int Lua_DumpToFile(lua_State* Ls) {
 
 // ---------- P2-20 dump(value[, depth]) ----------
 inline void DumpValue(lua_State* Ls, int idx, int depth, int maxDepth,
-                      const std::string& indent, const std::string& label, int* lines) {
-    if (*lines > 400) return;
-    int t = lua_type(Ls, idx);
-    if (t == LUA_TTABLE && depth < maxDepth) {
-        PushLog(indent + label + "{");
+                      const std::string& label, int* lines) {
+    constexpr int kMaxLines = 400;
+    if (*lines >= kMaxLines) return;
+    const std::string prefix = std::string(depth * 2, ' ') + label;
+    auto emit = [&](const std::string& text) {
+        if (*lines >= kMaxLines) return;
+        PushLog(text);
+        if (t_runOut) RunOutAppend(text);
         ++(*lines);
-        int absIdx = (idx > 0) ? idx : (lua_gettop(Ls) + idx + 1);
+    };
+    if (lua_istable(Ls, idx) && depth < maxDepth) {
+        emit(prefix + "{");
         lua_pushnil(Ls);
         int shown = 0;
-        while (lua_next(Ls, absIdx) != 0) {
-            std::string key;
-            if (lua_type(Ls, -2) == LUA_TSTRING) key = lua_tostring(Ls, -2);
-            else key = std::to_string((long long)lua_tointeger(Ls, -2));
-            DumpValue(Ls, lua_gettop(Ls), depth + 1, maxDepth,
-                      indent + "  ", key + " = ", lines);
+        while (lua_next(Ls, idx) != 0) {
+            if (shown == 64 || *lines >= kMaxLines) {
+                lua_pop(Ls, 2);  // 提前结束时同时弹出 key 和 value。
+                emit(std::string((depth + 1) * 2, ' ') + "…（条目过多，已截断）");
+                break;
+            }
+            lua_pushvalue(Ls, -2);
+            const std::string key = LuaJoinArgs(Ls, lua_gettop(Ls));
             lua_pop(Ls, 1);
-            if (++shown >= 64) { PushLog(indent + "  ...(truncated)"); break; }
+            DumpValue(Ls, lua_gettop(Ls), depth + 1, maxDepth, key + " = ", lines);
+            lua_pop(Ls, 1);
+            ++shown;
         }
-        PushLog(indent + "}");
-        ++(*lines);
+        emit(std::string(depth * 2, ' ') + "}");
         return;
     }
-    std::string line = indent + label;
-    switch (t) {
-    case LUA_TNIL: line += "nil"; break;
-    case LUA_TBOOLEAN: line += (lua_toboolean(Ls, idx) ? "true" : "false"); break;
-    case LUA_TNUMBER: line += std::to_string((long long)lua_tointeger(Ls, idx)); break;
-    case LUA_TSTRING: line += std::string("\"") + lua_tostring(Ls, idx) + "\""; break;
-    case LUA_TTABLE: line += "{...}"; break;
-    default:
-        line += lua_typename(Ls, t);
-        if (lua_isuserdata(Ls, idx) || luaL_getmetafield(Ls, idx, "__tostring")) {
-            // 注意：luaL_getmetafield 成功时已把函数压栈
-            if (lua_isfunction(Ls, -1)) {
-                lua_pushvalue(Ls, idx);
-                if (lua_pcall(Ls, 1, 1, 0) == LUA_OK) {
-                    const char* s = lua_tostring(Ls, -1);
-                    if (s) line = indent + label + s;
-                }
-                lua_pop(Ls, 1);
-            } else {
-                lua_pop(Ls, 1);
-            }
-        }
-        break;
-    }
-    PushLog(line);
-    ++(*lines);
+    luaL_checkstack(Ls, 3, "dump");
+    lua_pushvalue(Ls, idx);
+    emit(prefix + LuaJoinArgs(Ls, lua_gettop(Ls)));
+    lua_pop(Ls, 1);
 }
 
 inline int Lua_Dump(lua_State* Ls) {
-    int maxDepth = luaL_optinteger(Ls, 2, 2);
-    if (maxDepth < 1) maxDepth = 1;
-    if (maxDepth > 6) maxDepth = 6;
+    luaL_checkany(Ls, 1);
+    const auto maxDepth = std::clamp<lua_Integer>(luaL_optinteger(Ls, 2, 2), 1, 6);
+    luaL_checkstack(Ls, 32, "dump");
     int lines = 0;
-    DumpValue(Ls, 1, 0, maxDepth, "", "", &lines);
+    DumpValue(Ls, 1, 0, static_cast<int>(maxDepth), "", &lines);
     lua_pushinteger(Ls, lines);
     return 1;
 }
@@ -4122,7 +4659,13 @@ inline int g_onLeaveNextId = 1;
 
 inline void OnLeaveBridge(uint64_t* regs8, uint64_t* ret_io, int hook_id) {
     if (!L) return;
-    std::lock_guard<std::recursive_timed_mutex> lock(g_luaMutex);
+    // hookAfter 需要同步改返回值，不能延迟；但**绝不能**阻塞游戏线程。
+    // 拿不到 VM 锁就丢这一次（计数可查），宁可少抓一帧。
+    std::unique_lock<std::recursive_timed_mutex> lock(g_luaMutex, std::defer_lock);
+    if (!lock.try_lock_for(std::chrono::milliseconds(2))) {
+        g_afterDropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (!CallbackStackOk()) {
         PushLog("[回调跳过] 目标线程剩余栈不足 64KB（避免栈溢出崩溃）：hookAfter 回调未执行");
         return;
@@ -4170,6 +4713,132 @@ inline void OnLeaveBridge(uint64_t* regs8, uint64_t* ret_io, int hook_id) {
         ret_io[0] = (uint64_t)lua_tointeger(L, -1);   // 允许改返回值（x0）
     }
     lua_pop(L, 1);
+}
+
+// hookDefer([on]) -> 当前模式, 丢弃数, 队列积压
+// 延迟派发（默认开）：hook 回调只在目标线程做寄存器快照，Lua 由脚本侧回放。
+// 关掉会恢复"目标线程同步执行 Lua"，只有确实需要在回调里改参数/立刻生效时才关。
+inline int Lua_HookDefer(lua_State* Ls) {
+    if (lua_gettop(Ls) >= 1) g_hookDefer.store(lua_toboolean(Ls, 1) != 0);
+    lua_pushboolean(Ls, g_hookDefer.load() ? 1 : 0);
+    lua_pushinteger(Ls, (lua_Integer)g_hookDropped.load(std::memory_order_relaxed));
+    lua_pushinteger(Ls, (lua_Integer)((g_hookRingHead.load(std::memory_order_relaxed) -
+                                       g_hookRingTail.load(std::memory_order_relaxed)) &
+                                      (kHookRingSize - 1)));
+    return 3;
+}
+
+// ---------- 可执行内存（手写零回调桩用） ----------
+// 目标线程秒调几千次的热函数，用它自己的机器码桩才能做到"每次调用不进 Lua VM"。
+struct CodePageRec {
+    void*  p = nullptr;
+    size_t len = 0;
+    bool   exec = false;   // true = 已 mprotect 成 RX
+};
+inline std::map<uintptr_t, CodePageRec> g_codePages;
+
+// codeAlloc([bytes]) -> addr | nil, err
+// 申请一页 RW 内存（默认 4KB），用于写桩。
+inline int Lua_CodeAlloc(lua_State* Ls) {
+    size_t want = (size_t)luaL_optinteger(Ls, 1, 4096);
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t len = ((want + (size_t)ps - 1) / (size_t)ps) * (size_t)ps;
+    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        lua_pushnil(Ls);
+        lua_pushfstring(Ls, "codeAlloc: mmap 失败: %s", strerror(errno));
+        return 2;
+    }
+    memset(p, 0, len);
+    g_codePages[(uintptr_t)p] = CodePageRec{p, len, false};
+    lua_pushinteger(Ls, (lua_Integer)(uintptr_t)p);
+    return 1;
+}
+
+// codeWrite(addr, {u32...} | rawstring) -> 写入字节数
+// 已 seal 的页会临时改回 RW 写完再 seal 回去，方便回填 literal。
+inline int Lua_CodeWrite(lua_State* Ls) {
+    uintptr_t addr = (uintptr_t)luaL_checkinteger(Ls, 1);
+    size_t written = 0;
+
+    // 找所属页，必要时临时解除 RX
+    uintptr_t pageAddr = 0;
+    CodePageRec rec;
+    for (auto& kv : g_codePages) {
+        if (addr >= kv.first && addr < kv.first + kv.second.len) {
+            pageAddr = kv.first; rec = kv.second; break;
+        }
+    }
+    if (pageAddr && rec.exec)
+        mprotect((void*)pageAddr, rec.len, PROT_READ | PROT_WRITE);
+
+    if (lua_istable(Ls, 2)) {
+        int n = (int)lua_objlen(Ls, 2);   // LuaJIT 5.1 API
+        uint32_t* dst = (uint32_t*)addr;
+        for (int i = 1; i <= n; ++i) {
+            lua_rawgeti(Ls, 2, i);
+            dst[i - 1] = (uint32_t)lua_tointeger(Ls, -1);
+            lua_pop(Ls, 1);
+        }
+        written = (size_t)n * 4;
+    } else {
+        size_t len = 0;
+        const char* s = luaL_checklstring(Ls, 2, &len);
+        memcpy((void*)addr, s, len);
+        written = len;
+    }
+
+    if (pageAddr && rec.exec) {
+        __builtin___clear_cache((char*)addr, (char*)addr + written);
+        mprotect((void*)pageAddr, rec.len, PROT_READ | PROT_EXEC);
+    }
+    lua_pushinteger(Ls, (lua_Integer)written);
+    return 1;
+}
+
+// codeSeal(addr, len) -> true | false, err
+// 刷新指令缓存并 mprotect 成 RX。之后这个地址才能传给 hookFunc（要求可执行映射）。
+inline int Lua_CodeSeal(lua_State* Ls) {
+    uintptr_t addr = (uintptr_t)luaL_checkinteger(Ls, 1);
+    size_t len = (size_t)luaL_optinteger(Ls, 2, 0);
+    uintptr_t pageAddr = 0;
+    CodePageRec rec;
+    for (auto& kv : g_codePages) {
+        if (addr >= kv.first && addr < kv.first + kv.second.len) {
+            pageAddr = kv.first; rec = kv.second; break;
+        }
+    }
+    if (!pageAddr) {
+        lua_pushboolean(Ls, 0);
+        lua_pushstring(Ls, "codeSeal: 地址不属于 codeAlloc 分配的页");
+        return 2;
+    }
+    if (len == 0 || len > rec.len) len = rec.len;
+    __builtin___clear_cache((char*)addr, (char*)addr + len);
+    if (mprotect((void*)pageAddr, rec.len, PROT_READ | PROT_EXEC) != 0) {
+        lua_pushboolean(Ls, 0);
+        lua_pushfstring(Ls, "codeSeal: mprotect 失败: %s", strerror(errno));
+        return 2;
+    }
+    g_codePages[pageAddr].exec = true;
+    lua_pushboolean(Ls, 1);
+    return 1;
+}
+
+// codeFree(addr) -> boolean
+inline int Lua_CodeFree(lua_State* Ls) {
+    uintptr_t addr = (uintptr_t)luaL_checkinteger(Ls, 1);
+    for (auto it = g_codePages.begin(); it != g_codePages.end(); ++it) {
+        if (addr >= it->first && addr < it->first + it->second.len) {
+            munmap(it->second.p, it->second.len);
+            g_codePages.erase(it);
+            lua_pushboolean(Ls, 1);
+            return 1;
+        }
+    }
+    lua_pushboolean(Ls, 0);
+    return 1;
 }
 
 inline int Lua_HookAfter(lua_State* Ls) {
@@ -4341,7 +5010,10 @@ inline int Lua_Capabilities(lua_State* Ls) {
 #else
     sets("arch", "unknown");
 #endif
-    seti("api_count", (lua_Integer)ApiDocs().size());
+    sets("mode", "agent");
+    setb("injected", true);
+    seti("api_count", (lua_Integer)LuaApiCatalog::ApiDocs().size());
+    seti("available_api_count", (lua_Integer)LuaApiCatalog::ApiDocs().size());
     seti("pid", (lua_Integer)getpid());
     {   // 进程名
         char cmd[256] = {0};
@@ -4363,7 +5035,7 @@ inline int Lua_Capabilities(lua_State* Ls) {
         atrace_arthook_vm_state(buf, (int)sizeof(buf));
         sets("art_vm", buf);
     }
-    sets("native_hook", "hookfunc(替换) / hookCPU(instrument) / hookAfter(返回后) —— Dobby");
+    sets("native_hook", "hookFunc(替换) / hookCpu(instrument) / hookAfter(返回后) —— Dobby");
     setb("native_art_hook", false);           // LSPlant 不支持 native 方法
     setb("array_index", true);                // obj[i]
     setb("array_len_method", true);           // obj:len()
@@ -4378,8 +5050,8 @@ inline int Lua_Capabilities(lua_State* Ls) {
     lua_newtable(Ls);
     const char* lim[] = {
         "回调里不能调 nativeBacktrace()（建表=分配，会报错）；用 nativeBacktraceInto(buf)",
-        "回调里不能用 ffi.* / ffi.C.*（硬报错）；重活用 call()/call_sync() 投递",
-        "artHook 不支持 native/abstract 方法（native 请用 hookfunc/hookAfter）",
+        "回调里不能用 ffi.* / ffi.C.*（硬报错）；重活用 call() 投递",
+        "artHook 不支持 native/abstract 方法（native 请用 hookFunc/hookAfter）",
         "artHookAll 不支持构造器 <init>（LSPlant 需要反射 Method；构造器只有 Constructor）",
         "Java 数组支持 obj[i] 和 obj:len()，但不支持 Lua 的 #obj",
         "hardware bp 由独立 perf_event 服务实现：不暂停目标、命中栈为查询时刻",
@@ -4421,17 +5093,38 @@ inline void Init() {
     // 而不是旧版那样只显示 '?'（外部 AI 反馈过这条）。
     static const luaL_Reg kGlobalFuncs[] = {
         {"print", Lua_Print},
+        {"log", Lua_Log},
+        {"logAll", Lua_LogAll},
+        {"bpCapture", Lua_BpCapture},
+        {"bpLogs", Lua_BpLogs},
+        // 脚本绘制（App 悬浮层批量渲染）
+        {"drawText", Lua_DrawText},
+        {"drawLine", Lua_DrawLine},
+        {"drawBox", Lua_DrawBox},
+        {"drawCircle", Lua_DrawCircle},
+        {"drawPoint", Lua_DrawPoint},
+        {"drawClear", Lua_DrawClear},
+        {"drawFlush", Lua_DrawFlush},
+        {"drawScreen", Lua_DrawScreen},
+        // 文件读写（App 侧执行；目标进程没权限时 App 走 root）
+        {"readFile", Lua_ReadFile},
+        {"writeFile", Lua_WriteFile},
+        {"fileExists", Lua_FileExists},
+        {"clearLogBuffer", Lua_ClearLogBuffer},
+        {"luaMenu", Lua_LuaMenu},
+        {"luaMultiMenu", Lua_LuaMultiMenu},
+        {"prompt", Lua_Prompt},
         {"getBase", Lua_GetBase},
-        {"clearbase", Lua_ClearBase},
-        {"module_info", Lua_ModuleInfo},
+        {"nativeCall", Lua_NativeCall},
+        {"clearBase", Lua_ClearBase},
+        {"moduleInfo", Lua_ModuleInfo},
         {"symbols", Lua_Symbols},
         {"scan", Lua_Scan},
-        {"hookCPU", Lua_Hook},
-        {"hookfunc", Lua_HookReplace},
-        {"removehook", Lua_HookUnhook},
-        {"remove_all_hook", Lua_RemoveAllHooks},
+        {"hookCpu", Lua_Hook},
+        {"hookFunc", Lua_HookReplace},
+        {"removeHook", Lua_HookUnhook},
+        {"removeAllHook", Lua_RemoveAllHooks},
         {"hooks", Lua_Hooks},
-        {"hook_list", Lua_Hooks},
         {"whoami", Lua_WhoAmI},
         {"artHook", Lua_ArtHook},
         {"artHookAll", Lua_ArtHookAll},
@@ -4439,15 +5132,9 @@ inline void Init() {
         {"artHooks", Lua_ArtHooks},
         {"artStatus", Lua_ArtStatus},
         {"javaNew", Lua_JavaNew},
-        {"readPtrNum", Lua_ReadPtrNum},
-        {"readU8", Lua_ReadByte},
         {"readU16", Lua_ReadU16},
         {"readI8", Lua_ReadI8},
         {"readI16", Lua_ReadI16},
-        {"readU32", Lua_ReadDword},
-        {"readI32", Lua_ReadInt32},
-        {"readU64", Lua_ReadQword},
-        {"readI64", Lua_ReadInt64},
         {"readU64Num", Lua_ReadU64Num},
         {"readI64Num", Lua_ReadI64Num},
         {"verify", Lua_Verify},
@@ -4471,13 +5158,18 @@ inline void Init() {
         {"nativeBacktrace", Lua_NativeBacktrace},
         {"nativeBacktraceInto", Lua_NativeBacktraceInto},
         {"nativeFrame", Lua_NativeFrame},
+        {"codeAlloc", Lua_CodeAlloc},
+        {"codeWrite", Lua_CodeWrite},
+        {"codeSeal", Lua_CodeSeal},
+        {"codeFree", Lua_CodeFree},
+        {"hookDefer", Lua_HookDefer},
         {"hookAfter", Lua_HookAfter},
         {"removeAfter", Lua_RemoveAfter},
         {"afterHooks", Lua_AfterHooks},
         {"call", Lua_CallOnMain},
-        {"call_stats", Lua_CallStats},
-        {"call_done", Lua_CallDone},
-        {"call_sync", Lua_CallSync},
+        {"callStats", Lua_CallStats},
+        {"callDone", Lua_CallDone},
+        {"callSync", Lua_CallSync},
         {"msleep", Lua_Msleep},
         {"readByte", Lua_ReadByte},
         {"readDword", Lua_ReadDword},
@@ -4490,7 +5182,7 @@ inline void Init() {
         {"readQwordHex", Lua_ReadQwordHex},
         {"readInt32", Lua_ReadInt32},
         {"readInt64", Lua_ReadInt64},
-        {"self_info", Lua_SelfInfo},
+        {"selfInfo", Lua_SelfInfo},
         {"readBytes", Lua_ReadBytes},
         {"readString", Lua_ReadString},
         {"writeByte", Lua_WriteByte},
@@ -4503,14 +5195,16 @@ inline void Init() {
         {"writeString", Lua_WriteString},
         {"regsOf", Lua_RegsOf},
         {"setReg", Lua_SetReg},
+        {"kill", Lua_Kill},
         {"api", Lua_Api},
         {"help", Lua_Help},
         {nullptr, nullptr},
     };
     luaL_register(L, "_G", kGlobalFuncs);
+    LuaApiCatalog::RegisterAliases(L);
 
     // regs_t 对应 arm64 上 dobby.h 的 RegisterContext，脚本可在
-    // hookCPU 回调中检查 x0-x28/sp/fp/lr 与浮点寄存器。
+    // hookCpu 回调中检查 x0-x28/sp/fp/lr 与浮点寄存器。
     const char* setup_ffi = R"(
         local ffi = require("ffi")
         ffi.cdef[[
@@ -4570,7 +5264,7 @@ inline void Init() {
 
         -- number / "0x..." / cdata / lightuserdata -> "0x..."（64 位不丢精度）
         function hexOf(x)
-            local c = ffi.cast("uint64_t", x)
+            local c = u64(x)
             local hi = tonumber(c / 0x100000000ULL)
             local lo = tonumber(c - ffi.cast("uint64_t", hi) * ffi.cast("uint64_t", 0x100000000LL))
             if hi == 0 then return string.format("0x%x", lo) end
@@ -4722,7 +5416,7 @@ inline void Init() {
     // 于是回调里调 ffi.C.SSL_write 之类会"静默成功/静默失败"，hits 在涨但记录为 0 条。
     // 现在额外在 __index 里拦截 "C"：回调深度 >0 时返回一个"谁调谁报错"的代理。
     {
-        const char* guard = R"(
+        const char* guard = R"LUA(
             local ok, real = pcall(require, "ffi")
             if ok and real then
                 local names = {"cast","cdef","new","typeof","metatype","gc","sizeof",
@@ -4734,7 +5428,7 @@ inline void Init() {
                         guarded[n] = function(...)
                             if _G.__atrace_cb_depth and _G.__atrace_cb_depth > 0 then
                                 error("回调内不能调用 ffi." .. n ..
-                                      "（会静默失败/闪退）：把这段放进 call(runner) 或 call_sync", 2)
+                                      "（会静默失败/闪退）：把这段放进 call(runner)", 2)
                             end
                             return f(...)
                         end
@@ -4748,7 +5442,7 @@ inline void Init() {
                         return function()
                             error("回调内不能调用 ffi.C." .. tostring(k) ..
                                   "（回调上下文里 ffi 会静默失败/闪退）：" ..
-                                  "把这段放进 call(runner) 或 call_sync", 2)
+                                  "把这段放进 call(runner)", 2)
                         end
                     end,
                 })
@@ -4769,7 +5463,7 @@ inline void Init() {
                 -- 逃生舱：极少数确实要在回调里用 ffi 的场景（后果自负）
                 _G.__atrace_ffi_raw = real
             end
-        )";
+        )LUA";
         if (luaL_dostring(L, guard) != LUA_OK) {
             const char* e = lua_tostring(L, -1);
             PushLog(std::string("[Lua] ffi 回调守卫初始化失败: ") + (e ? e : "未知错误"));

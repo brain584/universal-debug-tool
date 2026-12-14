@@ -48,6 +48,9 @@ object McpHttpServer {
     private val PROTOCOL_OK = setOf("2024-11-05", "2025-03-26", "2025-06-18")
 
     @Volatile private var serverSocket: ServerSocket? = null
+    // AI clients may reconnect aggressively; never let one thread per connection
+    // accumulate without bound.
+    private val connSlots = java.util.concurrent.Semaphore(8)
     @Volatile private var running = false
     @Volatile private var lastError: String = ""
 
@@ -75,8 +78,14 @@ object McpHttpServer {
                     } catch (e: Exception) {
                         break
                     }
-                    Thread { handleConnection(ctx.applicationContext, sock) }
-                        .apply { isDaemon = true }.start()
+                    if (!connSlots.tryAcquire()) {
+                        runCatching { sock.close() }
+                        continue
+                    }
+                    Thread {
+                        try { handleConnection(ctx.applicationContext, sock) }
+                        finally { connSlots.release() }
+                    }.apply { isDaemon = true }.start()
                 }
             }.apply { isDaemon = true; name = "mcp-http-accept"; start() }
             Log.i(TAG, "本地 MCP 已启动: ${statusText()}")
@@ -124,7 +133,8 @@ object McpHttpServer {
 
     private fun handleConnection(ctx: Context, sock: Socket) {
         try {
-            sock.soTimeout = 0
+            // A client that vanishes without closing must not pin a thread.
+            sock.soTimeout = 300_000
             val input = BufferedInputStream(sock.getInputStream())
             val out = sock.getOutputStream()
 
@@ -300,8 +310,8 @@ object McpHttpServer {
                             .put("name", "atrace-mobile-mcp")
                             .put("version", "1.0.0"))
                         .put("instructions",
-                            "ATrace 手机端 MCP：工具的实际执行发生在手机目标进程内" +
-                            "（需先注入并连接 agent）。首次使用可先调 run_lua 执行 api()。" ))
+                            "run_lua 根据 SO 通道状态选择目标进程或 MCP 本地 Lua。" +
+                             "执行 api() 查看目录，执行 help(\"logging\") 查询分组。"))
                 }
                 "ping" -> ok(JSONObject())
                 "tools/list" -> {

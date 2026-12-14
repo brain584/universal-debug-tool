@@ -46,6 +46,15 @@ class MainActivity : AppCompatActivity() {
     // ── Activity 生命周期 ──
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 崩溃取证：Java 异常也写进同一个 trace 文件（目标进程死亡时 App 会死，
+        // 但 logcat 拿不到现场，所以自己落盘）
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            runCatching {
+                java.io.File("/storage/emulated/0/rbwork/atrace_trace.log").appendText(
+                    "[java-crash] thread=${t.name}\n" + e.stackTraceToString() + "\n")
+            }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
         super.onCreate(savedInstanceState)
         // 配色主题必须在 setContentView 之前应用。
         AccentThemes.applyTheme(this)
@@ -82,6 +91,10 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             val r = com.Alive.Trace.overlay.McpHttpServer.applyPref(this)
             Log.i("ATrace", "local mcp(启动时): $r")
+        }
+        // 脚本菜单/输入框的 UI 回调：App 启动就挂上（悬浮窗没开时脚本拿 nil，不会干等）
+        runCatching {
+            com.Alive.Trace.overlay.NativeBridge.setUiCallback()
         }
 
         // 头像：打开关于页。

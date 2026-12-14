@@ -78,6 +78,6 @@ class ClipboardEditText @JvmOverloads constructor(
         val e = selectionEnd.coerceAtLeast(0)
         if (s == e) return ""
         return runCatching { text.subSequence(minOf(s, e), maxOf(s, e)).toString() }
-            .getOrDefault("")
+            .getOrNull().orEmpty()
     }
 }

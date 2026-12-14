@@ -1,4 +1,4 @@
-﻿*.iml
+*.iml
 .gradle
 .kotlin/
 /local.properties
@@ -23,3 +23,11 @@ tools/__pycache__/
 tools/pc_config.ini
 tools/script_backups/
 *.pyc
+
+# 本机历史备份、构建日志和专用手机构建环境脚本
+/backup/
+/build-win.log
+/build.sh
+/build-inner.sh
+# 未通过 LuaJIT 语法/机器码安全验证的本机草稿，不作为可运行示例发布
+/docs/examples/zero-hook-pread.lua

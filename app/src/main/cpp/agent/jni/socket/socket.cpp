@@ -38,6 +38,11 @@
 
 #include <atomic>
 #include <string>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <condition_variable>
+#include <vector>
 #include <vector>
 
 #define TAG "AgentSocket"
@@ -81,6 +86,31 @@ std::atomic<bool> g_auth_ready{false};
 uint32_t          g_client_uid = 0;   // 允许直连的 GUI uid（0 = 未指定）
 std::atomic<int>  g_listen_fd{-1};
 std::atomic<int>  g_client_fd{-1};
+
+// ── 多线程发送（脚本线程也会往客户端推包：菜单/输入框请求）──
+std::mutex  g_sendMu;
+uint32_t    g_sendCounter = 0;
+uint8_t     g_nonceS2C[12] = {0};
+
+// 同一时刻只允许一个「真正在跑」的脚本：共享一个 lua_State。
+// 但脚本卡在菜单/输入框上时是**暂停**状态（g_scriptPaused>0），此时允许
+// 再跑别的脚本 —— 否则 AI 写的菜单脚本不选完，别的 run_lua 全部拿不到结果。
+std::atomic<bool> g_scriptRunning{false};
+std::atomic<int>  g_scriptPaused{0};
+std::atomic<int>  g_scriptSeq{1};
+
+// ── 悬浮窗 UI 请求（阻塞式 luaMenu / luaMultiMenu / prompt）──
+struct UiWaiter {
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    done = false;
+    bool                    cancelled = false;
+    bool                    killed = false;     // 用户点了「强制结束脚本」
+    std::string             payload;   // App 回传的 JSON
+};
+std::mutex                        g_uiMu;
+std::map<int, UiWaiter*>          g_uiWaiters;
+std::atomic<int>                  g_uiSeq{1};
 uint8_t           g_key[kKeyLen];
 uint8_t           g_nonce[kNonceLen];
 
@@ -314,15 +344,43 @@ std::string AgentHandleCommand(const std::string& cmd) {
                  (unsigned long long)(uintptr_t)p);
         return buf;
     }
-    if (cmd.rfind("lua_logs ", 0) == 0) {
+    if (cmd == "lua_logs" || cmd.rfind("lua_logs ", 0) == 0) {
         // 返回格式：第一行为当前日志总数（新水位），
         // 其余行为 from 之后新增的日志。
-        size_t from = 0;
-        try { from = (size_t)std::stoull(cmd.substr(9)); } catch (...) { from = 0; }
-        std::vector<std::string> logs = LuaEngine::TakeLogsSince(from);
-        std::string out = std::to_string(LuaEngine::LogCount()) + "\n";
+        // 现在 lua_logs 返回的是脚本日志池（log() 写进去的那些），
+        // 第一行是总条数，其余一条一行。
+        std::vector<std::string> logs = LuaEngine::LogPoolAll();
+        std::string out = std::to_string(logs.size()) + "\n";
         for (const auto& s : logs) out += s + "\n";
         return out;
+    }
+    if (cmd.rfind("killtask ", 0) == 0) {
+        int id = 0;
+        sscanf(cmd.c_str() + 9, "%d", &id);
+        int n = LuaEngine::CancelCallTasks(id);
+        return "OK killtask " + std::to_string(n);
+    }
+    if (cmd.rfind("killpid ", 0) == 0) {
+        int pid = 0;
+        sscanf(cmd.c_str() + 8, "%d", &pid);
+        if (pid <= 0) return "ERR pid";
+        if (pid == (int)getpid()) _exit(0);
+        return ::kill(pid, SIGKILL) == 0 ? "OK killed"
+                                         : std::string("ERR ") + strerror(errno);
+    }
+    if (cmd.rfind("killtask ", 0) == 0) {
+        int id = 0;
+        sscanf(cmd.c_str() + 9, "%d", &id);
+        int n = LuaEngine::CancelCallTasks(id);
+        return "OK killtask " + std::to_string(n);
+    }
+    if (cmd.rfind("killpid ", 0) == 0) {
+        int pid = 0;
+        sscanf(cmd.c_str() + 8, "%d", &pid);
+        if (pid <= 0) return "ERR pid";
+        if (pid == (int)getpid()) _exit(0);
+        return ::kill(pid, SIGKILL) == 0 ? std::string("OK killed")
+                                         : std::string("ERR ") + strerror(errno);
     }
     if (cmd.rfind("lua ", 0) == 0) {
         return LuaEngine::RunScript(cmd.substr(4));
@@ -348,6 +406,93 @@ std::string AgentHandleCommand(const std::string& cmd) {
 }
 
 // ── 每连接处理器 ───────────────────────────────────────
+
+// 任何线程都可以用它往当前客户端推一条消息（发送计数器必须串行）。
+bool SendServerMsg(const std::string& msg) {
+    std::lock_guard<std::mutex> lk(g_sendMu);
+    int fd = g_client_fd.load();
+    if (fd < 0) return false;
+    return SendMessage(fd, reinterpret_cast<const uint8_t*>(msg.data()),
+                       msg.size(), g_key, g_nonceS2C, g_sendCounter);
+}
+
+// 连接断开/停止服务时，把还在等用户的脚本唤醒（结果是"取消"）。
+void CancelAllUiWaiters(bool killed = false) {
+    std::lock_guard<std::mutex> lk(g_uiMu);
+    for (auto& kv : g_uiWaiters) {
+        std::lock_guard<std::mutex> wl(kv.second->mu);
+        kv.second->cancelled = true;
+        if (killed) kv.second->killed = true;
+        kv.second->done = true;
+        kv.second->cv.notify_all();
+    }
+}
+
+// 把 "UIREQ <id> <json>" 推给 App 并**阻塞**等它回 "uiresult <id> <json>"。
+// 返回 0 = 拿到结果（out 里是 JSON），-1 = 没连上/被取消。
+//
+// 两类特殊请求：
+//   · "noreply":true —— 只发不等（绘制每帧批量提交走这条，避免目标线程被 RTT 拖住）；
+//   · draw_* / file_*  —— 和断点请求一样加超时，旧版 App 不认识时脚本不会永久卡死。
+int AgentUiRequestImpl(const char* json, char* out, int cap) {
+    if (!json) return -1;
+    if (g_client_fd.load() < 0) return -1;
+    const std::string jsonText(json);
+    const bool noreply = jsonText.find("\"noreply\":true") != std::string::npos;
+    if (!noreply && (!out || cap <= 0)) return -1;
+    const int id = g_uiSeq.fetch_add(1);
+    const std::string req = "UIREQ " + std::to_string(id) + " " + jsonText;
+    if (noreply) return SendServerMsg(req) ? 0 : -1;
+
+    UiWaiter w;
+    {
+        std::lock_guard<std::mutex> lk(g_uiMu);
+        g_uiWaiters[id] = &w;
+    }
+    bool sent = SendServerMsg(req);
+    int rc = -1;
+    if (sent) {
+        std::unique_lock<std::mutex> lk(w.mu);
+        const bool fileRequest = req.find("\"kind\":\"file_") != std::string::npos;
+        const bool timed = fileRequest ||
+                           req.find("\"kind\":\"bp_") != std::string::npos ||
+                           req.find("\"kind\":\"draw") != std::string::npos;
+        if (timed) {
+            const auto timeout = std::chrono::milliseconds(fileRequest ? 120000 : 4000);
+            if (!w.cv.wait_for(lk, timeout, [&w] { return w.done; })) w.cancelled = true;
+        } else w.cv.wait(lk, [&w] { return w.done; });
+        if (!w.cancelled && w.payload.size() < size_t(cap)) {
+            snprintf(out, (size_t)cap, "%s", w.payload.c_str());
+            rc = 0;
+        } else if (w.killed) {
+            rc = -2;   // 用户点了「强制结束」→ Lua 层直接报错收尾
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_uiMu);
+        g_uiWaiters.erase(id);
+    }
+    return rc;
+}
+
+// "uiresult <id> <json>"（App -> agent）：唤醒等待中的脚本。**不回包**，
+// 否则这条 ack 会被客户端当成上一个请求的响应，把结果搞串。
+void HandleUiResult(const std::string& cmd) {
+    size_t p = 9;                       // strlen("uiresult ")
+    size_t sp = cmd.find(' ', p);
+    if (sp == std::string::npos) return;
+    int id = atoi(cmd.substr(p, sp - p).c_str());
+    std::string payload = cmd.substr(sp + 1);
+    std::lock_guard<std::mutex> lk(g_uiMu);
+    auto it = g_uiWaiters.find(id);
+    if (it == g_uiWaiters.end()) return;
+    UiWaiter* w = it->second;
+    std::lock_guard<std::mutex> wl(w->mu);
+    w->payload = payload;
+    w->done = true;
+    w->cv.notify_all();
+}
+
 void HandleClient(int fd) {
     // 安全检查放在最前面：未通过校验的连接不发送任何数据。
     if (!PeerAllowed(fd)) {
@@ -358,14 +503,18 @@ void HandleClient(int fd) {
     uint8_t nonce_c2s[12], nonce_s2c[12];
     DirectionNonce(g_nonce, false, nonce_c2s);
     DirectionNonce(g_nonce, true,  nonce_s2c);
-    uint32_t recv_counter = 0, send_counter = 0;
+    uint32_t recv_counter = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_sendMu);
+        memcpy(g_nonceS2C, nonce_s2c, 12);
+        g_sendCounter = 0;
+    }
 
     // 立即推送事件（服务端 -> 客户端方向）。
     {
         char ev[96];
         snprintf(ev, sizeof(ev), "EVENT agent:connected pid=%d", getpid());
-        SendMessage(fd, reinterpret_cast<const uint8_t*>(ev), strlen(ev),
-                    g_key, nonce_s2c, send_counter);
+        SendServerMsg(ev);
     }
 
     while (g_running.load()) {
@@ -375,11 +524,48 @@ void HandleClient(int fd) {
         // 会把明文脚本写进 logcat。
         LOGI("recv cmd len=%zu", cmd.size());
 
+        // 用户点了「强制结束脚本」：把等待中的菜单全部按 kill 唤醒，
+        // Lua 层收到 -2 会 luaL_error 直接结束脚本。不回包。
+        if (cmd == "scriptkill") {
+            CancelAllUiWaiters(true);
+            continue;
+        }
+
+        // 菜单/输入框的答复：只唤醒等待者，不回包（理由见 HandleUiResult）。
+        if (cmd.rfind("uiresult ", 0) == 0) {
+            HandleUiResult(cmd);
+            continue;
+        }
+
+        // lua 丢到独立线程执行：脚本里 luaMenu/prompt 会阻塞很久，
+        // 期间这条连接必须还能收 "uiresult"（否则菜单永远等不到结果）。
+        if (cmd.rfind("lua ", 0) == 0) {
+            // 有脚本在跑、且它没卡在菜单上 → 忙
+            if (g_scriptRunning.load() && g_scriptPaused.load() == 0) {
+                SendServerMsg("ERR busy: 已有脚本在运行");
+                continue;
+            }
+            const int id = g_scriptSeq.fetch_add(1);
+            std::string script = cmd.substr(4);
+            g_scriptRunning.store(true);
+            // 立刻回执：调用方拿到 id 后去等 LUADONE，不再占着这条连接
+            SendServerMsg("OK started " + std::to_string(id));
+            std::thread([script, id]() {
+                LuaEngine::t_scriptId = id;
+                std::string r = LuaEngine::RunScript(script);
+                LuaEngine::t_scriptId = 0;
+                if (r.empty()) r = "[Lua] 执行完成（无输出）";
+                g_scriptRunning.store(false);
+                std::string msg = "LUADONE " + std::to_string(id) + "\n" + r;
+                SendServerMsg(msg);
+            }).detach();
+            continue;
+        }
+
         std::string resp = AgentHandleCommand(cmd);
-        if (!SendMessage(fd, reinterpret_cast<const uint8_t*>(resp.data()),
-                         resp.size(), g_key, nonce_s2c, send_counter))
-            break;
+        if (!SendServerMsg(resp)) break;
     }
+    CancelAllUiWaiters();
     close(fd);
     LOGI("client disconnected");
 }
@@ -491,6 +677,84 @@ void* ServerThread(void*) {
 
 extern "C" {
 
+// 脚本暂停/恢复（菜单、输入框等待时用）：让别的脚本能插进来跑，
+// 同时告诉 App「这个脚本在等用户，先别等它的结果了」。
+void AgentScriptPause(int delta) {
+    if (delta > 0) {
+        g_scriptPaused.fetch_add(1);
+        SendServerMsg("LUAPAUSE " + std::to_string(LuaEngine::t_scriptId));
+    } else if (delta < 0) {
+        g_scriptPaused.fetch_sub(1);
+        SendServerMsg("LUARESUME " + std::to_string(LuaEngine::t_scriptId));
+    }
+}
+
+// Lua 层每产生一行输出就调这里：直接推 "LUAOUT <行>" 给 App 的脚本日志框。
+
+// ── 日志落盘：进程随时可能被 kill / 崩溃，日志池留在内存里就一起没了。
+// 把每一行追加写进目标自己的 files 目录（同 uid 可写），App 侧发现进程退出后
+// 用 su 读回来追加到脚本日志框，"死前最后几行"就不会丢。
+static int g_logFd = -1;
+static size_t g_logBytes = 0;
+static std::string g_logPath;
+
+static std::string AgentLogPath() {
+    if (!g_logPath.empty()) return g_logPath;
+    char cmd[256] = {0};
+    FILE* f = fopen("/proc/self/cmdline", "rb");
+    if (f) {
+        size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
+        fclose(f);
+        cmd[n] = 0;
+    }
+    std::string proc(cmd);
+    std::string pkg = proc.substr(0, proc.find(':'));
+    if (pkg.empty()) pkg = proc;
+    if (pkg.find('/') != std::string::npos) pkg = "unknown";
+    g_logPath = "/data/user/0/" + pkg + "/files/atrace_last.log";
+    return g_logPath;
+}
+
+static void MirrorLog(const char* s, size_t n) {
+    if (!s || n == 0) return;
+    if (g_logFd < 0) {
+        g_logFd = open(AgentLogPath().c_str(),
+                       O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (g_logFd < 0)
+            g_logFd = open("/data/local/tmp/atrace_last.log",
+                           O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (g_logFd < 0) return;
+        g_logBytes = 0;
+    }
+    if (g_logBytes > 256u * 1024u) {   // 超过 256KB 截断，避免无限增长
+        if (ftruncate(g_logFd, 0) == 0) g_logBytes = 0;
+    }
+    ssize_t w = write(g_logFd, s, n);
+    if (w > 0) g_logBytes += (size_t)w;
+    (void)write(g_logFd, "\n", 1);
+    g_logBytes += 1;
+}
+
+extern "C" void AgentPushOutput(int id, const char* s, int len) {
+    if (!s || len <= 0) return;
+    // 先落盘再发：进程下一秒可能就没了，落盘是唯一能活下来的副本
+    MirrorLog(s, (size_t)len);
+    if (g_client_fd.load() < 0) return;
+    std::string msg = "LUAOUT " + std::to_string(id) + " ";
+    msg.append(s, (size_t)len);
+    SendServerMsg(msg);
+}
+
+// Lua 层调用：把一个 UI 请求推给 App 悬浮窗并阻塞等待（见 AgentUiRequestImpl）。
+int AgentUiRequest(const char* json, char* out, int cap) {
+    return AgentUiRequestImpl(json, out, cap);
+}
+
+// 停止服务/重置时取消所有等待中的 UI 请求。
+void AgentUiCancelAll() {
+    CancelAllUiWaiters();
+}
+
 // 兼容旧名称：没有认证材料时拒绝启动（返回 -1）。
 int AgentSocketStart() {
     if (!g_auth_ready.load()) {
@@ -517,6 +781,7 @@ int AgentStartWithAuth(const void* blob) {
 }
 
 void AgentSocketStop() {
+    CancelAllUiWaiters();
     g_running = false;
     // 注意：抽象 socket 的**名字只在 close() 时释放**，只 shutdown 不够，
     int lfd = g_listen_fd.exchange(-1);

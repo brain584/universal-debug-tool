@@ -30,35 +30,176 @@ bool writeFile(const std::string& path, const void* data, size_t size) {
     return file.good();
 }
 
+// 读 /proc/<pid>/stat 里的 ppid 与 starttime（字段 4 和 22）。
+// comm 里可能有空格和括号，所以从**最后一个 ')'** 之后开始数 token：
+//   token0=state(3) token1=ppid(4) ... token19=starttime(22)
+static bool ReadStatFields(pid_t pid, int* ppid, unsigned long long* starttime) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE* f = fopen(path, "re");
+    if (!f) return false;
+    char buf[1024] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return false;
+    const char* rp = strrchr(buf, ')');
+    if (!rp) return false;
+    // 跳过 ") "，然后逐个 token
+    char state = 0;
+    int field = 0;
+    long long vals[24] = {0};
+    const char* p = rp + 1;
+    while (*p && field < 23) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (field == 0) { state = *p++; field = 1; continue; }
+        vals[field++] = strtoll(p, (char**)&p, 10);
+    }
+    if (field < 20) return false;
+    if (ppid) *ppid = (int)vals[1];
+    if (starttime) *starttime = (unsigned long long)vals[19];
+    return true;
+}
+
+// 判断某个 pid 是不是 zygote。
+// 注意：某些内核/KernelSU 环境下读别的进程 /proc/<pid>/comm 会失败，
+// 所以 comm 读不到时退回读它的 cmdline（zygote64 / zygote / app_process64 ...）。
+static std::string ReadProcCommOrCmdline(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    FILE* f = fopen(path, "re");
+    if (f) {
+        char comm[96] = {0};
+        if (fgets(comm, sizeof(comm) - 1, f)) {
+            fclose(f);
+            std::string s(comm);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (!s.empty()) return s;
+        } else {
+            fclose(f);
+        }
+    }
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    f = fopen(path, "re");
+    if (!f) return "";
+    char buf[256] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return "";
+    std::string s(buf);
+    size_t slash = s.find_last_of('/');
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+    return s;
+}
+
+static std::string ReadProcFileFirstToken(pid_t pid, const char* leaf) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/%s", pid, leaf);
+    FILE* f = fopen(path, "re");
+    if (!f) return "";
+    char buf[256] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return "";
+    return std::string(buf);
+}
+
+// 判断父进程是不是 zygote。
+// 注意：不同 ROM 上 zygote 的 comm 可能是 "zygote64"、"zygote"，甚至就是 "main"
+//（实测 MIUI/HyperOS 就是 "main"），所以必须同时看 cmdline：
+//     /system/bin/app_process64 ... zygote
+static bool IsZygote(pid_t pid) {
+    std::string comm = ReadProcFileFirstToken(pid, "comm");
+    std::string cmd  = ReadProcFileFirstToken(pid, "cmdline");
+    auto hit = [](const std::string& s) {
+        return s.find("zygote") != std::string::npos ||
+               s.find("app_process") != std::string::npos;
+    };
+    return hit(comm) || hit(cmd);
+}
+
+// 选"主进程"，而不是同名的看门狗子进程 / usap 池进程。
+// 规则（按可靠性）：
+//   1) cmdline 精确匹配包名；
+//   2) 优先 ppid 是 zygote 的那个（主进程的父进程必然是 zygote）；
+//   3) 否则取 starttime 最小的（主进程先于看门狗存在）；
+//   4) 排除 comm == usap64 的池进程。
 pid_t getProcessPid(const std::string& processName) {
     DIR* dir = opendir("/proc");
     if (!dir) return -1;
-    
-    pid_t result = -1;
+
+    struct Cand { pid_t pid; int ppid; bool zygoteParent; unsigned long long start; };
+    std::vector<Cand> cands;
+
     struct dirent* entry;
-    
     while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_type != DT_DIR) continue;
-        
-        // 检查是否为数字目录
-        char* end;
-        pid_t pid = strtol(entry->d_name, &end, 10);
-        if (*end != '\0') continue;
-        
-        // 读取 cmdline
-        std::string cmdlinePath = format("/proc/%d/cmdline", pid);
-        std::ifstream cmdline(cmdlinePath);
-        std::string name;
-        std::getline(cmdline, name, '\0');
-        
-        if (name == processName) {
-            result = pid;
-            break;
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        char* end = nullptr;
+        long pid = strtol(entry->d_name, &end, 10);
+        if (!end || *end != '\0' || pid <= 0) continue;
+
+        char cmdlinePath[64];
+        snprintf(cmdlinePath, sizeof(cmdlinePath), "/proc/%ld/cmdline", pid);
+        FILE* cf = fopen(cmdlinePath, "re");
+        if (!cf) continue;
+        char name[512] = {0};
+        size_t rn = fread(name, 1, sizeof(name) - 1, cf);
+        fclose(cf);
+        if (rn == 0) continue;
+        if (processName != name) continue;          // 第一段就是包名才要
+
+        char commPath[64];
+        snprintf(commPath, sizeof(commPath), "/proc/%ld/comm", pid);
+        FILE* mf = fopen(commPath, "re");
+        if (mf) {
+            char comm[64] = {0};
+            if (fgets(comm, sizeof(comm) - 1, mf)) {
+                if (strncmp(comm, "usap64", 6) == 0) { fclose(mf); continue; }
+            }
+            fclose(mf);
+        }
+
+        int ppid = 0;
+        unsigned long long start = 0;
+        if (!ReadStatFields((pid_t)pid, &ppid, &start)) continue;
+        cands.push_back({(pid_t)pid, ppid, ppid > 0 && IsZygote(ppid), start});
+    }
+    closedir(dir);
+
+    // ── 问诊日志：把候选和最终选择写到磁盘（App 侧可直接读）──
+    {
+        FILE* lf = fopen("/storage/emulated/0/rbwork/atrace_pid.log", "ae");
+        if (lf) {
+            fprintf(lf, "[resolve] pkg=%s n=%zu\n", processName.c_str(), cands.size());
+            for (auto& c : cands)
+                fprintf(lf, "  pid=%d ppid=%d comm=%s cmd=%s zygote=%d start=%llu\n",
+                        (int)c.pid, c.ppid,
+                        ReadProcFileFirstToken(c.ppid, "comm").c_str(),
+                        ReadProcFileFirstToken(c.ppid, "cmdline").c_str(),
+                        (int)c.zygoteParent, c.start);
+            fclose(lf);
         }
     }
-    
-    closedir(dir);
-    return result;
+    if (cands.empty()) return -1;
+
+    // 1) ppid 是 zygote 的优先；同组里取 starttime 最小
+    int best = -1;
+    unsigned long long bestStart = ~0ULL;
+    for (auto& c : cands) {
+        if (!c.zygoteParent) continue;
+        if (c.start < bestStart) { bestStart = c.start; best = c.pid; }
+    }
+    if (best <= 0) {
+        // 2) 没有 zygote 父亲（比如 double-fork 到 init）→ 直接取 starttime 最小
+        for (auto& c : cands) {
+            if (c.start < bestStart) { bestStart = c.start; best = c.pid; }
+        }
+    }
+    {
+        FILE* lf = fopen("/storage/emulated/0/rbwork/atrace_pid.log", "ae");
+        if (lf) { fprintf(lf, "  => chosen pid=%d\n", best); fclose(lf); }
+    }
+    return best;
 }
 
 std::vector<MapEntry> parseMaps(pid_t pid) {

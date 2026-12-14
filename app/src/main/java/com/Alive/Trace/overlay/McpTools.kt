@@ -14,17 +14,31 @@ import org.json.JSONObject
  *
  * ## 与「手机本地 MCP」的关系
  * 用户要求：USB 连着 → 电脑 MCP 调手机工具；没连 USB → 可以走本地。
- * 这里只负责"手机侧工具"这一端；电脑侧脚本负责在两种模式间切换
- * （连不上手机时 `--local` 模式直接在本机处理/或提示用户改用手机本地 MCP）。
+ * 本类同时供手机工具界面与桥接调用；无需 USB 即可从手机界面执行。
+ * 电脑代理的 `--mode local` 只提供 local_info；auto 离线展示缓存，后续请求重连。
  *
  * ## 为什么用 org.json
  * Android 自带 `org.json`，不用为了一个 JSON 解析引入第三方依赖，
  * 也不会和项目现有依赖冲突。
  */
 object McpTools {
+    private const val MAX_LOCAL_LUA_CHARS = 256 * 1024
+
+    // UI、手机桥与 MCP 代理共享目录；只构建一次，不向调用方暴露可变 JSON 对象。
+    private val catalogJson: String by lazy { buildCatalogJson() }
+    private val requiredArguments: Map<String, List<String>> by lazy {
+        val catalog = JSONArray(catalogJson)
+        (0 until catalog.length()).associate { i ->
+            val tool = catalog.getJSONObject(i)
+            val required = tool.getJSONObject("inputSchema").getJSONArray("required")
+            tool.getString("name") to (0 until required.length()).map { required.getString(it) }
+        }
+    }
 
     /** tools/list 的返回：MCP 规范的 JSON 数组（name / description / inputSchema）。 */
-    fun listJson(): String {
+    fun listJson(): String = catalogJson
+
+    private fun buildCatalogJson(): String {
         fun schema(vararg props: Pair<String, String>, required: List<String>): JSONObject {
             val p = JSONObject()
             for ((k, t) in props) p.put(k, JSONObject().put("type", t))
@@ -39,17 +53,39 @@ object McpTools {
             JSONObject()
                 .put("name", "run_lua")
                 .put("description",
-                    "在目标进程的 LuaJIT 里执行一段 Lua 脚本，返回本次执行的结果与 print 输出。" +
-                    "目标内注入了宿主 API：getBase / hookCPU / hookfunc / removehook / call / msleep / " +
-                    "read* / write* / regsOf / setReg / print / api() / help()。" +
-                    "**第一次用请先执行 api() 或 help()**，它会返回全部函数的签名(sig)、返回值(ret)、" +
-                    "说明(desc) 和示例(example)；api(\"hookfunc\") 可单查一个。")
+                    "SO 通道已连接时在目标进程执行 Lua，未连接时在 App 内执行普通 Lua。" +
+                    "本地支持普通 Lua、FFI、api()、help()、prompt() 和菜单；文件 IO、系统命令和动态加载仍受限。" +
+                    "目标接口需要先注入并连接 SO 通道。")
                 .put("inputSchema", schema("script" to "string", required = listOf("script")))
         )
         arr.put(
             JSONObject()
+                .put("name", "il2cpp")
+                .put("description",
+                    "IL2CPP 反射工具（不依赖 ffi/新库：用 agent 的 symbols() 建符号表 + nativeCall 直接调 il2cpp C API）。" +
+                    "cmd: init / find / methods / fields / getstatic / setstatic / invoke / new / string / eval。" +
+                    "class 传短名或“命名空间.类名”；method/field 传名字；args 传 Lua 字面量列表（如 1,\"abc\"）；" +
+                    "string 时 text 传字符串内容；eval 时 script 里可直接用 M（库对象）。需要已注入并连接 SO 通道。")
+                .put("inputSchema", schema(
+                    "cmd" to "string", "class" to "string", "method" to "string",
+                    "field" to "string", "args" to "string", "value" to "string",
+                    "argc" to "string", "script" to "string", "lib" to "string", "text" to "string",
+                    required = listOf("cmd")))
+        )
+        arr.put(
+            JSONObject()
+                .put("name", "kill")
+                .put("description",
+                    "终止：type=task 取消排队中的主线程任务（target=任务 id，0=全部）；" +
+                    "type=script 结束当前脚本；type=pid 杀进程（target=pid，走 root 引擎，可杀卡死的 agent）。")
+                .put("inputSchema", schema(
+                    "type" to "string", "target" to "string",
+                    required = listOf("type")))
+        )
+        arr.put(
+            JSONObject()
                 .put("name", "agent_status")
-                .put("description", "查询手机端 agent socket 是否已连接（脚本执行的前提）")
+                .put("description", "查询 agent 连接及目标进程摘要；未连接不影响 run_lua 执行 App 本地 Lua")
                 .put("inputSchema", schema(required = emptyList()))
         )
         arr.put(
@@ -61,7 +97,7 @@ object McpTools {
         arr.put(
             JSONObject()
                 .put("name", "list_modules")
-                .put("description", "列出目标进程已加载的模块（需先连接 agent）")
+                .put("description", "列出当前目标进程模块；优先使用 agent，未连接时通过 root 引擎读取 /proc/<pid>/maps")
                 .put("inputSchema", schema(required = emptyList()))
         )
         arr.put(
@@ -274,8 +310,8 @@ object McpTools {
         arr.put(
             JSONObject()
                 .put("name", "bp_status")
-                .put("description", "查询硬件断点服务状态：是否运行、目标 pid、状态文本、最近一条 OK/ERR")
-                .put("inputSchema", schema(required = emptyList()))
+                .put("description", "查询硬件断点服务状态：是否运行、目标 pid、状态文本、最近一条 OK/ERR；可选 addr 查询该断点条件、捕获配置及样本计数，不重装断点。")
+                .put("inputSchema", schema("addr" to "string", required = emptyList()))
         )
         arr.put(
             JSONObject()
@@ -294,10 +330,16 @@ object McpTools {
                 .put("name", "bp_set")
                 .put("description",
                     "下硬件断点。addr 可直接给地址，也可用 module+offset（如 module=libtutorial.so, offset=0x1234）。" +
-                    "type: x=执行(rw=读写数据)，默认 x；len: 1/2/4/8，执行断点用 4")
+                    "pid 可选，用于校验断点服务绑定目标，省略时使用当前目标进程。" +
+                    "type: x=执行(rw=读写数据)，默认 x；len: 1/2/4/8，执行断点用 4。" +
+                    "可选 capture_reg（如 x0）、capture_offset（有符号十进制或 0x）、capture_size（0..1024，0 表示关闭捕获）、capture_condition（如 count>=512 或 mem:x1+0x18:4==0x7f454c46）。" +
+                    "condition 可选，使用 count/reg/mem 表达式在 HIT/CAPTURE 输出前过滤；空串清除。" +
+                    "count 是自配置以来已消费的 perf 样本数，不代表全部 CPU 命中；condition 不暂停线程。" +
+                    "命中后按寄存器加偏移读取，run_lua 执行 logAll() 查看；内存是事件接收后的近实时快照。")
                 .put("inputSchema", schema(
-                    "addr" to "string", "module" to "string", "offset" to "string",
-                    "type" to "string", "len" to "integer", required = emptyList()))
+                    "pid" to "integer", "addr" to "string", "module" to "string", "offset" to "string",
+                    "type" to "string", "len" to "integer", "condition" to "string", "capture_reg" to "string",
+                    "capture_offset" to "string", "capture_size" to "integer", "capture_condition" to "string", required = emptyList()))
         )
         arr.put(
             JSONObject()
@@ -309,6 +351,14 @@ object McpTools {
             JSONObject()
                 .put("name", "bp_clear_all")
                 .put("description", "清除所有断点")
+                .put("inputSchema", schema(required = emptyList()))
+        )
+        arr.put(
+            JSONObject()
+                .put("name", "bp_clear_hits")
+                .put("description",
+                    "清空命中记录与累计计数（不删断点本身）。高频断点会把命中环形缓冲塞满，"
+                    + "先 bp_clear_hits 再下新断点，才能拿到干净数据。")
                 .put("inputSchema", schema(required = emptyList()))
         )
         arr.put(
@@ -356,18 +406,37 @@ object McpTools {
         return try {
             val req = JSONObject(body)
             val name = req.optString("name", "")
+            val required = requiredArguments[name]
+                ?: return false to "ERR: 未知工具 $name"
+            if (req.has("args") && !req.isNull("args") && req.optJSONObject("args") == null)
+                return false to "ERR: args 必须是 JSON 对象"
             val args = req.optJSONObject("args") ?: JSONObject()
+            val missing = required.filter { !args.has(it) || args.isNull(it) }
+            if (missing.isNotEmpty()) return false to "ERR: 缺少参数 ${missing.joinToString(", ")}"
             when (name) {
                 "run_lua" -> {
                     val script = args.optString("script", "")
                     if (script.isBlank()) return false to "ERR: 缺少参数 script"
-                    val out = AdbBridge.runLuaForTools(script)
-                    // Lua 语法/运行错误时 agent 返回 "[Lua 错误] ..."，
-                    // 这些也要标记成 isError，否则 MCP 客户端会以为执行成功。
-                    val bad = out.startsWith("ERR") || out.contains("[Lua 错误]")
-                    // agent 侧已按 watermark 只回本次新日志，这里再加一条边界，肉眼也能分清。
-                    (!bad) to ("=== run_lua 本次输出（以上一轮为界） ===\n" + out)
+                    val connected = NativeBridge.socketIsConnected()
+                    val out = if (connected) {
+                        AdbBridge.runLuaForTools(script)
+                    } else {
+                        if (script.length > MAX_LOCAL_LUA_CHARS) return false to "ERR: 本地脚本超过字符数限制"
+                        NativeBridge.runLuaLocal(script, restricted = true)
+                    }
+                    val bad = out.startsWith("ERR") || out.startsWith("[Lua 错误]") ||
+                        out.startsWith("[Lua] 引擎忙") || out.startsWith("[Lua] 引擎未初始化")
+                    val mode = if (connected) "目标进程" else "MCP 本地"
+                    (!bad) to ("=== run_lua 本次输出 [$mode] ===\n" + out)
                 }
+                "il2cpp" -> DebugActions.il2cpp(DebugActions.Il2CppRequest(
+                    cmd = args.optString("cmd", ""), className = args.optString("class", ""),
+                    method = args.optString("method", ""), field = args.optString("field", ""),
+                    args = args.optString("args", ""), value = args.optString("value", "0"),
+                    argc = args.optString("argc", ""), script = args.optString("script", ""),
+                    lib = args.optString("lib", "/storage/emulated/0/rbwork/il2cpp.lua"),
+                    text = args.optString("text", "")))
+                "kill" -> DebugActions.kill(args.optString("type", ""), args.optString("target", ""))
                 "agent_status" -> {
                     // 外部 AI 反馈：只回 connected/not_connected 信息太少，
                     // 连的是哪个进程/hook 数都说不清。这里返回 agent 自报的摘要。
@@ -381,10 +450,15 @@ object McpTools {
                     if (s.isBlank()) false to "ERR: 进程扫描失败（需要 root）" else true to s
                 }
                 "list_modules" -> {
-                    if (!runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false))
-                        return false to "ERR: 未连接 agent"
-                    val s = runCatching { NativeBridge.socketModules() }.getOrNull().orEmpty()
-                    if (s.isBlank()) false to "ERR: 获取模块列表失败" else true to s
+                    var s = ""
+                    if (runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false))
+                        s = runCatching { NativeBridge.socketModules() }.getOrNull().orEmpty()
+                    // 没注入也可以查：root 引擎直接读 /proc/<pid>/maps
+                    if (s.isBlank())
+                        s = runCatching { NativeBridge.engineModules(currentTargetPid()) }
+                            .getOrNull().orEmpty()
+                    if (s.isBlank()) false to "ERR: 获取模块列表失败（需要 root 或已注入 agent）"
+                    else true to s
                 }
                 "mem_read" -> {
                     val pid = args.optInt("pid", 0)
@@ -437,7 +511,10 @@ object McpTools {
                             val p = ln.split('|')
                             if (p.size >= 3) {
                                 val a = p[0].toLongOrNull(16) ?: continue
-                                asmMap[a] = p[1] to p[2]
+                                // 第 4 段 =1 表示宽松补解（架构上不合法），显式标注出来
+                                val txt = if (p.size >= 4 && p[3] == "1")
+                                              p[2] + " (.invalid)" else p[2]
+                                asmMap[a] = p[1] to txt
                             }
                         }
                     }
@@ -455,29 +532,31 @@ object McpTools {
                 "inject_pid" -> {
                     val pid = args.optInt("pid", 0)
                     if (pid <= 0) return false to "ERR: 需要 pid（先用 list_processes 查）"
-                    val (ok, msg) = injectByPid(pid, args.optBoolean("zero", false),
-                        buildInjectorFlags(args))
-                    if (!ok) return false to msg
-                    // P1-12：注入成功后跑 autorun；no_autorun=true 时本次跳过（不动已存文件）
-                    val noAuto = args.optBoolean("no_autorun", false)
-                    val auto = if (noAuto)
-                        "\nautorun: 已按 no_autorun=true 跳过（已存脚本未改动）"
-                    else
-                        autorunSection(ctx, args.optString("autorun", ""))
-                    true to (msg + auto)
+                    DebugActions.injectPid(ctx, pid, args.optBoolean("zero", false),
+                        buildInjectorFlags(args), autorunSpec(args))
                 }
                 // ───────────── #16：拉起并注入 ─────────────
                 "launch_and_inject" -> doLaunchAndInject(ctx, args)
                 // ───────────── 注入后自动执行脚本（P1-12）─────────────
-                "get_autorun" -> doGetAutorun(ctx)
-                "set_autorun" -> doSetAutorun(ctx, args)
+                "get_autorun" -> DebugActions.getAutorun(ctx)
+                "set_autorun" -> DebugActions.setAutorun(ctx, args.optString("script", ""))
                 // ───────────── 硬件断点 ─────────────
                 // ───────────── Java/ART hook ─────────────
-                "art_hook" -> doArtHook(args)
-                "art_unhook" -> doArtUnhook(args)
-                "art_hooks" -> doArtHooks()
-                "agent_logs" -> doAgentLogs(args)
+                "art_hook" -> DebugActions.artHook(DebugActions.ArtHookRequest(
+                    className = args.optString("class", ""), method = args.optString("method", ""),
+                    signature = args.optString("signature", ""), mode = args.optString("mode", "log"),
+                    value = args.opt("value").takeUnless { it == JSONObject.NULL },
+                    valueType = args.optString("value_type", "auto"), script = args.optString("script", "")))
+                "art_unhook" -> DebugActions.artUnhook(args.optInt("id", 0))
+                "art_hooks" -> DebugActions.artHooks()
+                "agent_logs" -> DebugActions.agentLogs(args.optInt("lines", 100))
                 "bp_status" -> {
+                    if (args.has("addr")) {
+                        val (addr, error) = resolveAddrExpr(args.optString("addr", ""))
+                        if (addr == null || addr <= 0) return false to error.ifBlank { "ERR: 无效 addr" }
+                        val config = NativeBridge.bpConfig(addr)
+                        return config.startsWith("OK") to config
+                    }
                     val running = runCatching { NativeBridge.bpIsRunning() }
                         .getOrDefault(false)
                     val tpid = runCatching { NativeBridge.bpTargetPid() }.getOrDefault(0)
@@ -530,7 +609,7 @@ object McpTools {
                 }
                 "bp_stop" -> {
                     NativeBridge.bpStop()
-                    BpUi.clearAll()
+                    // 保留命中结果与断点小按钮（之前这里 clearAll，看起来像结果被清了）
                     runCatching { OverlayManager.instance?.syncBpChips() }
                     Thread.sleep(200)
                     val running = runCatching { NativeBridge.bpIsRunning() }
@@ -547,8 +626,11 @@ object McpTools {
                         return false to ("ERR: 断点服务绑定 pid=$svcPid，当前目标是 pid=$wantPid。\n" +
                             "旧断点地址在新进程里没有意义：先 bp_clear_all / bp_stop，再对新目标 bp_start。")
                     }
-                    val type = args.optString("type", "x").ifBlank { "x" }
+                    val type = args.optString("type", "x").ifBlank { "x" }.lowercase()
+                    if (type !in setOf("x", "r", "w", "rw")) return false to "ERR: type 只能是 x/r/w/rw"
                     var len = args.optInt("len", 0)
+                    if (args.has("len") && len !in setOf(1, 2, 4, 8))
+                        return false to "ERR: len 只能是 1/2/4/8"
                     var addr = parseAddr(args.optString("addr", ""))
                     if (addr <= 0) {
                         val module = args.optString("module", "")
@@ -559,18 +641,46 @@ object McpTools {
                         addr = base + parseAddr(args.optString("offset", "0"))
                     }
                     if (len <= 0) len = if (type == "x") 4 else 4
-                    val prev = runCatching { NativeBridge.bpLastLine() }.getOrNull().orEmpty()
-                    NativeBridge.bpSet(addr, type, len)
+                    if (args.has("capture_reg") || args.has("capture_offset") || args.has("capture_size") || args.has("capture_condition")) {
+                        val register = args.optString("capture_reg", "x0").lowercase()
+                        if (!Regex("x([0-9]|[12][0-9]|30)|fp|lr|sp|pc").matches(register))
+                            return false to "ERR: capture_reg 需要 x0..x30/fp/lr/sp/pc"
+                        val size = args.optString("capture_size", "").toIntOrNull()
+                        if (size == null || size !in 0..1024) {
+                            return false to "ERR capture_size must be an integer from 0 to 1024"
+                        }
+                        val text = args.optString("capture_offset", "0").trim()
+                        val sign = if (text.startsWith("-")) "-" else ""
+                        val digits = text.removePrefix("-").let {
+                            if (sign.isEmpty()) it.removePrefix("+") else it
+                        }
+                        val offset = if (digits.startsWith("0x", true)) {
+                            val hex = digits.substring(2)
+                            if (hex.isEmpty() || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) null
+                            else "$sign$hex".toLongOrNull(16)
+                        } else text.toLongOrNull()
+                        if (offset == null) return false to "ERR invalid capture_offset"
+                        val condition = args.optString("capture_condition", "")
+                        val result = NativeBridge.bpCapture(addr, register, offset, size, condition)
+                        if (!result.startsWith("OK")) return false to result
+                    }
+                    if (args.has("condition")) {
+                        val configured = NativeBridge.bpCondition(addr, args.optString("condition", ""))
+                        if (!configured.startsWith("OK")) return false to
+                            "$configured\n部分捕获配置可能已应用；请用 bp_status {addr} 查询现状。"
+                    }
                     val hex = "0x%x".format(addr)
-                    val line = waitBpReply(prev, hex, 2500)
+                    val line = NativeBridge.bpSetChecked(addr, type, len)
                     val ok = line.startsWith("OK")
+                    if (!ok) return false to (line + "\n安装失败可能已移除旧断点并清除配置，不会自动回滚；请查询 bp_status {addr}。")
                     if (ok) {
                         // P1-2：让 MCP 下的断点也出现在悬浮按钮里（0x地址 类型 ×命中数）
                         BpUi.upsert(addr, type, len)
                         runCatching { OverlayManager.instance?.syncBpChips() }
                     }
                     ok to (if (line.isNotBlank())
-                        "$line  (addr=$hex type=$type len=$len；悬浮按钮可点击清除)"
+                        "$line  (addr=$hex type=$type len=$len；悬浮按钮可点击清除)\n" +
+                            NativeBridge.bpConfig(addr)
                     else "ERR: 服务无响应（addr=$hex）")
                 }
                 "bp_clear" -> {
@@ -580,7 +690,7 @@ object McpTools {
                     if (addr <= 0) return false to "ERR: 需要 addr"
                     val prev = runCatching { NativeBridge.bpLastLine() }.getOrNull().orEmpty()
                     NativeBridge.bpClear(addr)
-                    val line = waitBpReply(prev, "0x%x".format(addr), 2000)
+                    val line = waitBpReply(prev, "OK clear", "0x%x".format(addr), 2000)
                     BpUi.clear(addr)
                     runCatching { OverlayManager.instance?.syncBpChips() }
                     line.startsWith("OK") to line
@@ -590,10 +700,17 @@ object McpTools {
                         return false to "ERR: 断点服务未运行"
                     val prev = runCatching { NativeBridge.bpLastLine() }.getOrNull().orEmpty()
                     NativeBridge.bpClearAll()
-                    val line = waitBpReply(prev, "clearall", 2000)
+                    val line = waitBpReply(prev, "OK clearall", "", 2000)
                     BpUi.clearAll()
                     runCatching { OverlayManager.instance?.syncBpChips() }
                     line.startsWith("OK") to line
+                }
+                "bp_clear_hits" -> {
+                    if (!runCatching { NativeBridge.bpIsRunning() }.getOrDefault(false))
+                        return false to "ERR: 断点服务未运行"
+                    NativeBridge.bpClearHits()
+                    runCatching { OverlayManager.instance?.syncBpChips() }
+                    true to "已清空命中记录与累计计数（断点本身保留）"
                 }
                 "bp_hits" -> {
                     val max = args.optInt("max", 20).coerceIn(1, 200)
@@ -707,8 +824,11 @@ object McpTools {
     }
 
     /** 从模块列表查基址：支持全路径 / 短名 / 包含匹配（取第一个匹配）。 */
-    private fun moduleBase(name: String): Long? {
-        val mods = runCatching { NativeBridge.socketModules() }.getOrNull().orEmpty()
+    fun moduleBase(name: String): Long? {
+        var mods = runCatching { NativeBridge.socketModules() }.getOrNull().orEmpty()
+        if (mods.isBlank())
+            mods = runCatching { NativeBridge.engineModules(currentTargetPid()) }
+                .getOrNull().orEmpty()
         if (mods.isBlank()) return null
         val want = name.trim()
         var partial: Long? = null
@@ -734,19 +854,28 @@ object McpTools {
      * 两种算"有响应"：出现**新的一行**；或同一地址重复设置导致文本没变、但当前行
      * 已包含本次的地址/关键字（例如连续两次 `set 0x1234 x 4`）。
      */
-    private fun waitBpReply(prev: String, expectToken: String, timeoutMs: Int): String {
+    /**
+     * 等断点服务的回复。
+     *
+     * 以前只要「最后一行里有这个地址」就返回，于是 bp_clear 会拿到上一次
+     * 同地址的 "OK set ..."（外部 AI 实测：clear 返回的却是 set）。现在必须
+     * 同时满足：① 与调用前不同；② 动词匹配（OK set / OK clear / OK clearall）；
+     * ③ 地址匹配（如果有）。
+     */
+    private fun waitBpReply(prev: String, verb: String, addrToken: String,
+                            timeoutMs: Int): String {
         val deadline = System.currentTimeMillis() + timeoutMs
-        var cur = prev
+        var last = prev
         while (System.currentTimeMillis() < deadline) {
-            Thread.sleep(80)
-            cur = runCatching { NativeBridge.bpLastLine() }.getOrDefault(prev)
-            if (cur.isBlank()) continue
-            if (cur != prev) return cur
-            if (expectToken.isNotBlank() && cur.contains(expectToken, ignoreCase = true)) {
-                return cur
-            }
+            Thread.sleep(60)
+            val cur = runCatching { NativeBridge.bpLastLine() }.getOrNull().orEmpty()
+            if (cur.isBlank() || cur == prev) continue
+            last = cur
+            if (verb.isNotBlank() && !cur.startsWith(verb)) continue
+            if (addrToken.isNotBlank() && !cur.contains(addrToken, ignoreCase = true)) continue
+            return cur
         }
-        return cur
+        return last
     }
 
     /**
@@ -1116,9 +1245,11 @@ object McpTools {
         if (searchRunning())
             return false to ("ERR: 已有搜索/过滤在后台运行（status=${searchStatusText()}），" +
                 "等它结束再过滤")
-        if (searchCount() <= 0)
-            return false to ("ERR: 结果集为空，无法过滤（先 fuzzy_start 做快照；" +
-                "精确搜索结果请用 search_refine）")
+        // 模糊初始化会把结果集清空，所以不能用"结果数>0"做守卫，
+        // 否则初始化后第一次过滤就被拦下（用户实测：模糊永远 0 条）。
+        if (!runCatching { NativeBridge.fuzzyReady() }.getOrDefault(false))
+            return false to ("ERR: 模糊快照未就绪（先 fuzzy_start 做一次初始化）；" +
+                "精确搜索结果请用 search_refine")
         runCatching { NativeBridge.fuzzyFilter(op) }
         val opName = when (op) {
             0 -> "未变化"; 1 -> "有变化"; 2 -> "变大"; else -> "变小"
@@ -1149,245 +1280,26 @@ object McpTools {
 
     /** 用 ptrace 注入器（或零 ptrace）注入到指定 pid；成功后记录目标并连接 agent。 */
     // ───────────── Java/ART hook（MCP 声明式封装，底层走 agent 的 Lua artHook）─────────────
-    private fun luaQuote(s: String): String {
-        val sb = StringBuilder("\"")
-        for (c in s) {
-            when (c) {
-                '\\' -> sb.append("\\\\")
-                '"' -> sb.append("\\\"")
-                '\n' -> sb.append("\\n")
-                '\r' -> {}
-                '\t' -> sb.append("\\t")
-                else -> sb.append(c)
-            }
-        }
-        sb.append('"')
-        return sb.toString()
-    }
+    /**
+     * 注入。
+     *
+     * pkg 非空且没有额外开关时走**按包名注入器**（`injector <pkg>`）：
+     * 这条路径由注入器自己在最早期抓住进程，比"Kotlin 轮询 pidof 再 spawn 一次
+     * 注入器"快几百毫秒——后者会把注入拖到目标基线之后，反作弊一看"新增匿名
+     * 可执行页 + 289ms 未调度"就命中了（用户实测）。
+     */
+    fun injectByPid(pid: Int, zero: Boolean = false, extraFlags: String = "",
+                    pkg: String = ""): Pair<Boolean, String> =
+        InjectionActions.injectByPid(pid, zero, extraFlags, pkg)
 
-    private fun luaLiteral(v: Any?): String = when (v) {
-        null, JSONObject.NULL -> "nil"
-        is Boolean -> if (v) "true" else "false"
-        is Number -> v.toString()
-        is String -> {
-            val s = v.trim()
-            val asLong = s.toLongOrNull()
-            val asDouble = s.toDoubleOrNull()
-            when {
-                asLong != null -> asLong.toString()
-                asDouble != null -> asDouble.toString()
-                s.equals("true", true) -> "true"
-                s.equals("false", true) -> "false"
-                s.equals("nil", true) || s.equals("null", true) -> "nil"
-                else -> luaQuote(v)
-            }
-        }
-        else -> luaQuote(v.toString())
-    }
-
-    private fun modeHint(mode: String): String = when (mode) {
-        "log" -> "回调只打日志、不影响原方法；命中后用 agent_logs 读取（形如 [art] ... HIT ...）。"
-        "replace" -> "回调直接返回固定值（原方法不执行；基本类型会自动装箱）。"
-        else -> "回调执行你给的 Lua script：return 值覆盖返回值，return nil 透传调原方法。"
-    }
-
-    private fun doArtHook(args: JSONObject): Pair<Boolean, String> {
-        val cls = args.optString("class", "").trim()
-        val method = args.optString("method", "").trim()
-        if (cls.isEmpty() || method.isEmpty()) return false to "ERR: 需要 class 和 method"
-        val sig = args.optString("signature", "").trim()
-        val mode = args.optString("mode", "log").trim().lowercase()
-        val body: String = when (mode) {
-            "log" -> "  print(\"[art] " + cls + "." + method + " HIT id=\" .. tostring(ctx.id) .. \" this=\" .. tostring(ctx.this))"
-            "replace" -> {
-                val vt = args.optString("value_type", "auto").trim().lowercase()
-                val raw = if (args.has("value")) args.opt("value") else null
-                val lit = when (vt) {
-                    "number" -> (raw?.toString()?.toDoubleOrNull()?.let { n -> if (n == n.toLong().toDouble()) n.toLong().toString() else n.toString() }) ?: "0"
-                    "boolean" -> if (raw == true || raw?.toString().equals("true", true)) "true" else "false"
-                    "string" -> luaQuote(raw?.toString() ?: "")
-                    "null" -> "nil"
-                    else -> luaLiteral(raw)
-                }
-                "  return " + lit
-            }
-            "script" -> args.optString("script", "")
-            else -> return false to "ERR: mode 只能是 log / replace / script"
-        }
-        val script = buildString {
-            appendLine("local __id, __err = artHook(${luaQuote(cls)}, ${luaQuote(method)}, ${luaQuote(sig)}, function(ctx)")
-            appendLine(body)
-            appendLine("end)")
-            appendLine("if __id then print(\"__ATHOOK_ID__=\" .. tostring(__id)) else print(\"__ATHOOK_ERR__=\" .. tostring(__err)) end")
-        }
-        val out = runCatching { AdbBridge.runLuaForTools(script) }
-            .getOrElse { return false to "ERR: run_lua 异常: ${it.message}" }
-        val err = Regex("__ATHOOK_ERR__=(.+)").find(out)?.groupValues?.get(1)
-        if (err != null) return false to "ERR: artHook 失败: ${err.trim()}\n$out"
-        val id = Regex("__ATHOOK_ID__=(\\d+)").find(out)?.groupValues?.get(1)?.toIntOrNull()
-            ?: return false to "ERR: 无法解析 hook id（agent 是否已注入/连接？）\n$out"
-        return true to buildString {
-            appendLine("已安装 Java hook: id=$id")
-            appendLine("class=$cls method=$method signature=${sig.ifEmpty { "(按方法名唯一匹配)" }} mode=$mode")
-            appendLine(modeHint(mode))
-            append("原始响应：\n").append(out)
-        }
-    }
-
-    private fun doArtUnhook(args: JSONObject): Pair<Boolean, String> {
-        val id = args.optInt("id", 0)
-        if (id <= 0) return false to "ERR: 需要 id（art_hooks 可查）"
-        val script = "local ok, err = artUnhook($id)\n" +
-            "print(\"__ARTUNHOOK__=\" .. tostring(ok) .. \"|\" .. tostring(err))"
-        val out = runCatching { AdbBridge.runLuaForTools(script) }
-            .getOrElse { return false to "ERR: run_lua 异常: ${it.message}" }
-        val m = Regex("__ARTUNHOOK__=(\\w+)\\|(.*)").find(out)
-        val ok = m?.groupValues?.get(1)?.equals("true", true) == true
-        if (!ok) return false to "ERR: 卸载失败\n$out"
-        return true to "已卸载 Java hook id=$id"
-    }
-
-    private fun doArtHooks(): Pair<Boolean, String> {
-        val script = """
-            local hs = artHooks()
-            if #hs == 0 then print("__ARTHOOKS__=(none)") else
-              for _, h in ipairs(hs) do
-                print("__ARTHOOKS__=" .. h.id .. "|" .. h.class .. "|" .. h.method .. "|" .. h.signature .. "|" .. h.mode)
-              end
-            end
-        """.trimIndent()
-        val out = runCatching { AdbBridge.runLuaForTools(script) }
-            .getOrElse { return false to "ERR: run_lua 异常: ${it.message}" }
-        val rows = Regex("__ARTHOOKS__=(.+)").findAll(out).map { it.groupValues[1].trim() }.toList()
-        if (rows.isEmpty()) return false to "ERR: 无法读取 hook 列表（agent 是否已注入？）\n$out"
-        if (rows.size == 1 && rows[0] == "(none)") return true to "当前没有 Java hook"
-        return true to buildString {
-            appendLine("当前 Java hook: ${rows.size} 个")
-            for (r in rows) appendLine(r)
-            append("原始响应：\n").append(out)
-        }
-    }
-
-    private fun doAgentLogs(args: JSONObject): Pair<Boolean, String> {
-        var n = args.optInt("lines", 100)
-        if (n <= 0) n = 100
-        if (n > 400) n = 400
-        val all = runCatching { AdbBridge.toolLogs() }.getOrNull().orEmpty()
-        if (all.isBlank()) return true to "（暂无日志）"
-        val lines = all.split('\n').filter { it.isNotBlank() }
-        val tail = lines.takeLast(n)
-        return true to buildString {
-            appendLine("agent 日志（共 ${lines.size} 行，返回最后 ${tail.size} 行）：")
-            append(tail.joinToString("\n"))
-        }
-    }
-
-    fun injectByPid(pid: Int, zero: Boolean = false, extraFlags: String = ""): Pair<Boolean, String> {
-        if (pid <= 0) return false to "ERR: pid 不合法"
-
-        // P0-1：记录注入前的 agent 实例，注入后对比并打印证据。
-        // 固定 socket 名 + 无 detach 时，同进程重复注入会 bind 冲突、客户端连回旧 agent，
-        // 没有这行用户无法判断"到底换没换"。
-        val oldStatus = if (runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false)) {
-            runCatching { NativeBridge.socketAgentStatus() }.getOrNull().orEmpty()
-        } else ""
-        val oldInst = Regex("instance=(0x[0-9a-f]+)").find(oldStatus)?.groupValues?.get(1)
-        val oldPid = Regex("pid=(\\d+)").find(oldStatus)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val oldHooks = Regex("hooks=(\\d+)").find(oldStatus)?.groupValues?.get(1) ?: "?"
-        val wasConnected = oldStatus.isNotBlank()
-
-        // 重注入前先清理旧 agent 的 hook，避免 Dobby 跳板指向已失效的 Lua 状态。
-        val cleanup = runCatching { SocketUtil.cleanupHooksBeforeInject("重新注入 pid=$pid") }
-            .getOrNull().orEmpty()
-        val out = runCatching {
-            if (zero) NativeBridge.injectPidZero(pid)
-            else if (extraFlags.isBlank()) NativeBridge.injectPid(pid)
-            else NativeBridge.injectPidArgs(pid, extraFlags)
-        }.getOrNull().orEmpty()
-        // runCatching 拦不住 null，必须显式判空，否则后面 out.contains 会抛 NPE
-        //（外部 AI 实测过 "Parameter specified as non-null is null"）。
-        if (out.isBlank())
-            return false to ("注入失败（pid=$pid）：注入器没有返回任何输出" +
-                "（进程可能已退出 / 无 root / 注入器缺失）")
-        // 两条注入路径的成功标记不同：
-        //   · 传统 ptrace 注入器：native 输出含 "Injection successful"
-        //   · 零 ptrace（data-only）：native 输出 [ZPT-OK] / [ZPT-FAIL]
-        //     （与 UI 的 finishInject 判据一致，见 Pages.kt）
-        val zeroOk = out.contains("[ZPT-OK]")
-        val ok = out.contains("Injection successful") || zeroOk
-        if (!ok) return false to classifyInjectFailure(out, pid, zero)
-        // 记录为当前目标：agent 连接需要 pkg 名
-        val name = processNameOf(pid)
-        if (name.isNotEmpty()) {
-            OState.pid = pid
-            OState.pname = name
-            if (name.contains('.')) OState.pkg = name
-        }
-        var bpNote = ""
-        if (runCatching { NativeBridge.bpIsRunning() }.getOrDefault(false)) {
-            val svcPid = runCatching { NativeBridge.bpTargetPid() }.getOrDefault(0)
-            if (svcPid > 0 && svcPid != pid) {
-                runCatching { NativeBridge.bpStop() }
-                BpUi.clearAll()
-                runCatching { OverlayManager.instance?.syncBpChips() }
-                bpNote = "\n断点服务: 之前绑在 pid=$svcPid，已自动停止并清空旧断点（新目标需重新 bp_start）"
-            }
-        }
-        // 注入成功后 App 侧的 socket 通道要重连一次
-        val (cok, cmsg) = AdbBridge.connectAgentOnce(6000)
-        val base = out.lineSequence().firstOrNull { it.contains("Base:") }?.trim() ?: ""
-        return true to buildString {
-            if (zero) append("零 ptrace 注入成功 pid=") else append("注入成功 pid=")
-            append(pid)
-            if (name.isNotEmpty()) append(" (").append(name).append(")")
-            if (base.isNotEmpty()) append(" | ").append(base)
-            append("\n方式=").append(
-                if (zero) "零 ptrace（data-only GOT 劫持，无 ptrace 关系）"
-                else "传统 ptrace 注入器")
-            if (extraFlags.isNotBlank())
-                append("\n注入器开关=").append(extraFlags.trim())
-            if (cleanup.isNotBlank()) append("\n").append(cleanup)
-            append("\nagent: ").append(if (cok) cmsg else "未连上 - $cmsg")
-            // P0-1：实例证据（旧 → 新）
-            val newStatus = if (cok) {
-                runCatching { NativeBridge.socketAgentStatus() }.getOrNull().orEmpty()
-            } else ""
-            val newInst = Regex("instance=(0x[0-9a-f]+)").find(newStatus)?.groupValues?.get(1)
-            val newHooks = Regex("hooks=(\\d+)").find(newStatus)?.groupValues?.get(1) ?: "?"
-            append("\n[实例] ")
-            if (!wasConnected || oldInst == null) {
-                append("首次注入，instance=").append(newInst ?: "?")
-            } else if (oldInst == newInst) {
-                // P2-21：给可执行指令，而不是泛泛的"请重启"。
-                // 原因：agent 的抽象 socket 名固定（udt_debug_chan），旧 agent 不退出时新 agent
-                // bind 失败、客户端仍连回旧实例；当前 agent 也不支持 __detach__ 热替换。
-                val pkgForStop = name.ifEmpty { OState.pkg }
-                append("⚠ 旧 agent 仍占用：instance=").append(oldInst)
-                    .append(" 未变化（hooks=$oldHooks→$newHooks），新 agent 没能接管连接。")
-                append("\n  原因：agent socket 用固定抽象名 udt_debug_chan，旧 agent 未退出时新 agent ")
-                append("bind 失败、客户端仍连旧实例；当前 agent 不支持 __detach__ 热替换。")
-                append("\n  处理（任选其一，需 root；本工具**不会**自动杀进程）：")
-                if (pkgForStop.contains('.'))
-                    append("\n    1) adb shell am force-stop ").append(pkgForStop)
-                        .append("  然后重新 inject_pid（pid 会变，先用 list_processes 查新 pid）")
-                else
-                    append("\n    1) adb shell am force-stop <包名>  然后重新 inject_pid（pid 会变）")
-                append("\n    2) 在手机上手动强停/重启目标 App，再 inject_pid")
-                append("\n  说明：只想复用旧 agent 的话可以继续用当前连接（hook/base 都是旧实例的）。")
-            } else {
-                append("旧 instance=").append(oldInst).append(" hooks=$oldHooks")
-                    .append(" → 新 instance=").append(newInst ?: "?")
-                    .append(" hooks=$newHooks（已更换）")
-            }
-            if (bpNote.isNotBlank()) append(bpNote)
-            if (oldPid != 0 && oldPid != pid) {
-                append("\n[实例] 注意：注入前连接的是 pid=$oldPid，目标 pid=$pid")
-            }
-        }
-    }
+    fun finalizeInject(pid: Int, out: String, zero: Boolean,
+                       extraFlags: String = "", cleanup: String = "",
+                       wasConnected: Boolean = false, oldInst: String? = null,
+                       oldHooks: String = "?", oldPid: Int = 0): Pair<Boolean, String> =
+        InjectionActions.finalizeInject(pid, out, zero, extraFlags, cleanup,
+            wasConnected, oldInst, oldHooks, oldPid)
 
     /**
-     *
      * 动机：`inject_pid` 只能往"已经跑起来几十秒"的进程里塞，而很多目标在启动后
      * 几秒就完成初始化 / 开始自检，最干净的注入窗口已经错过。
      * 这里把「force-stop → am start → 轮询 pid → 注入 → 连 agent → autorun」串成一步，
@@ -1396,86 +1308,12 @@ object McpTools {
     private fun doLaunchAndInject(ctx: Context, args: JSONObject): Pair<Boolean, String> {
         val pkg = args.optString("pkg", "").trim()
         if (pkg.isEmpty()) return false to "ERR: 需要 pkg（如 com.miui.calculator）"
-        val zero = args.optBoolean("zero", false)
-        val restart = args.optBoolean("restart", true)
-        val waitMs = args.optInt("wait_ms", 8000).coerceIn(500, 30000)
-        val explicitActivity = args.optString("activity", "").trim()
-
-        val pm = ctx.packageManager
-        val launch = runCatching { pm.getLaunchIntentForPackage(pkg) }.getOrNull()
-            ?: return false to "ERR: 找不到 $pkg 的启动入口（未安装 / 不是可启动应用）"
-        val comp = launch.component
-        val component = when {
-            explicitActivity.isNotEmpty() ->
-                if (explicitActivity.contains('/')) explicitActivity else "$pkg/$explicitActivity"
-            comp != null -> "${comp.packageName}/${comp.className}"
-            else -> ""
-        }
-
-        val sb = StringBuilder()
-        sb.append("launch_and_inject: pkg=").append(pkg)
-        if (component.isNotEmpty()) sb.append("  activity=").append(component)
-        sb.append('\n')
-        val t0 = System.currentTimeMillis()
-
-        // 1) 可选 force-stop：拿全新进程（旧 agent / 旧 hook 一并消失）
-        if (restart) {
-            runCatching { NativeBridge.runSuShell("am force-stop $pkg") }
-            sb.append("1) force-stop：已强停旧进程\n")
-            Thread.sleep(120)
-        } else {
-            sb.append("1) restart=false：不强停，直接拉起（可能拿到旧进程）\n")
-        }
-
-        // 2) 拉起：优先 root 的 am start（App 在后台也能拉起），失败再退回 startActivity
-        var launchOut = ""
-        if (component.isNotEmpty()) {
-            launchOut = runCatching { NativeBridge.runSuShell("am start -n $component") }
-                .getOrNull().orEmpty().trim()
-        }
-        val launchLooksBad = launchOut.isEmpty() ||
-            launchOut.contains("Error", true) || launchOut.contains("Exception", true) ||
-            launchOut.contains("does not exist", true) || launchOut.contains("not found", true)
-        if (launchLooksBad) {
-            runCatching {
-                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(launch)
-            }
-            if (launchOut.isNotEmpty()) sb.append("   am start 输出：").append(launchOut).append('\n')
-        }
-        sb.append("2) 已拉起（").append(if (launchLooksBad) "startActivity" else "am start").append("）\n")
-
-        // 3) 轮询 pid（30ms 一次；pidof 走 su，通常几十毫秒内就能看到）
-        var pid = 0
-        val deadline = System.currentTimeMillis() + waitMs
-        while (System.currentTimeMillis() < deadline) {
-            val out = runCatching { NativeBridge.runSuShell("pidof $pkg") }.getOrNull().orEmpty()
-            val cand = out.trim().split(Regex("\\s+"))
-                .firstOrNull { it.isNotEmpty() && it.all { c -> c.isDigit() } }
-                ?.toIntOrNull() ?: 0
-            if (cand > 0) { pid = cand; break }
-            Thread.sleep(30)
-        }
-        if (pid <= 0) {
-            return false to (sb.toString() +
-                "ERR: ${waitMs}ms 内没等到 $pkg 的进程（启动失败 / 包名不对 / 被系统拦截）")
-        }
-        sb.append("3) 拿到 pid=").append(pid)
-            .append("（启动→pid 用时 ").append(System.currentTimeMillis() - t0).append("ms）\n")
-
-        // 4) 注入（复用 injectByPid：含旧 hook 清理 / agent 连接 / 实例证据）
-        val (ok, msg) = injectByPid(pid, zero, buildInjectorFlags(args))
-        if (!ok) return false to (sb.toString() + msg)
-        sb.append(msg)
-        sb.append("\n4) 启动→注入完成总用时 ").append(System.currentTimeMillis() - t0).append("ms")
-
-        // 5) autorun（与 inject_pid 语义一致：失败只追加说明，不改变注入成功）
-        val noAuto = args.optBoolean("no_autorun", false)
-        val auto = if (noAuto)
-            "\nautorun: 已按 no_autorun=true 跳过（已存脚本未改动）"
-        else
-            autorunSection(ctx, args.optString("autorun", ""))
-        return true to (sb.toString() + auto)
+        return DebugActions.launchAndInject(ctx, InjectFlow.Opts(
+            pkg = pkg, zero = args.optBoolean("zero", false),
+            restart = args.optBoolean("restart", true), launchIfNeeded = true,
+            waitMs = args.optInt("wait_ms", 8000).coerceIn(500, 30000),
+            activity = args.optString("activity", "").trim(),
+            extraFlags = buildInjectorFlags(args)), autorunSpec(args))
     }
 
     /**
@@ -1521,44 +1359,8 @@ object McpTools {
         return sb.toString()
     }
 
-    /**
-     *（外部 AI 反馈：只回 "Cannot find remote dlopen" 看不出"进程不存在"）。
-     */
-    internal fun classifyInjectFailure(out: String, pid: Int, zero: Boolean): String {
-        val head = if (zero) "零 ptrace 注入失败（pid=$pid）" else "注入失败（pid=$pid）"
-        val t = out.lowercase()
-        val body = when {
-            t.contains("cannot find remote dlopen") || t.contains("cannot find process") ->
-                "\n原因：目标进程可能已经退出（pid 已失效）。\n" +
-                    "下一步：用 list_processes 查新 pid；或直接用 launch_and_inject 一步完成拉起+注入。"
-            t.contains("no such process") || t.contains("esrch") ->
-                "\n原因：进程不存在（可能刚被系统/看门狗杀掉）。\n下一步：list_processes 确认存活后再注入。"
-            t.contains("operation not permitted") || t.contains("eperm") || t.contains("ptrace_attach") ->
-                "\n原因：无权限 attach（目标 dumpable=0 / 有反调试 / 已被其他 tracer 占用）。\n" +
-                    "下一步：① 试 zero=true（不建 ptrace 关系）；② 目标重启后立刻注入（launch_and_inject）；" +
-                    "③ 加 stealth=true（memfd / hide-maps / dlclose-hide）。"
-            t.contains("library not found") || t.contains("cannot open agent") ->
-                "\n原因：agent .so 缺失或不可读。\n下一步：重装/重开 App 后重试（首次注入会自动解压）。"
-            zero && t.contains("[zpt-fail]") ->
-                "\n原因：零 ptrace 没撞到可劫持窗口（目标缺少 nanosleep/open 调用点，或 400ms 窗口没命中）。\n" +
-                    "下一步：改用传统注入 + stealth=true；或先让目标跑一会儿产生调用再重试。"
-            else ->
-                "\n原因未识别；注入器完整输出：\n" + out.takeLast(1000)
-        }
-        return head + "\n" + body
-    }
-
-    /** 从进程表里按 pid 反查进程名（list_processes 的 "pid|ppid|name" 格式）。 */
-    private fun processNameOf(pid: Int): String {
-        val table = runCatching { NativeBridge.scanProcesses() }.getOrNull().orEmpty()
-        for (line in table.lineSequence()) {
-            val parts = line.trim().split('|')
-            if (parts.size >= 3 && parts[0].trim().toIntOrNull() == pid) {
-                return parts[2].trim()
-            }
-        }
-        return ""
-    }
+    internal fun classifyInjectFailure(out: String, pid: Int, zero: Boolean): String =
+        InjectionActions.classifyInjectFailure(out, pid, zero)
 
     /** 允许 "0x1234" / "1234" / 十进制数字（JSON number 被 optString 转成十进制）。 */
     private fun parseAddr(s: String): Long {
@@ -1685,97 +1487,10 @@ object McpTools {
      * 语义：autorun 失败**不改变**注入成功的判定（inject_pid 仍返回 ok），
      * 但这里必须把失败原因写清楚，方便 AI / 人直接定位。
      */
-    private fun autorunSection(ctx: Context, explicit: String): String {
-        var script = explicit
-        val source: String
-        if (script.isNotBlank()) {
-            source = "参数 autorun"
-        } else {
-            val f = runCatching { AdbBridge.autorunFile(ctx) }.getOrNull()
-                ?: return "\nautorun: 跳过（无法定位 <filesDir>/scripts/autorun.lua）"
-            if (!f.isFile)
-                return "\nautorun: 跳过（未传 autorun 参数，且 " + f.absolutePath + " 不存在）"
-            val read = runCatching { f.readText() }
-            if (read.isFailure)
-                return "\nautorun: 读取失败（" + f.absolutePath + "）: " +
-                    (read.exceptionOrNull()?.message ?: "未知错误")
-            script = read.getOrNull().orEmpty()
-            source = f.absolutePath
-        }
-        if (script.isBlank()) return "\nautorun: 跳过（脚本为空）"
-        if (!runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false))
-            return "\nautorun: 跳过（agent 未连接，SO 通道不可用；注入本身已成功）"
-        val out = runCatching { AdbBridge.runLuaForTools(script) }
-            .getOrElse { e ->
-                return "\nautorun: 执行失败（来源=" + source + "）: run_lua 异常 " +
-                    (e.message ?: e.toString()) +
-                    "\n（注入本身已成功，autorun 失败不影响注入结果）"
-            }
-        val bad = out.startsWith("ERR") || out.contains("[Lua 错误]")
-        val body = if (out.length > 4000)
-            out.take(4000) + "\n…（输出过长已截断；完整脚本日志用 agent_logs 读）"
-        else out
-        return buildString {
-            append("\nautorun: ").append(if (bad) "执行失败" else "已执行")
-            append("（来源=").append(source).append("）")
-            if (bad) append("；注入本身已成功，autorun 失败不影响注入结果")
-            append("\n--- autorun 输出 ---\n").append(body.trimEnd())
-            if (bad)
-                append("\n提示：常见原因是 Lua 语法错误或调用了不存在的 API" +
-                    "（可先 run_lua 执行 api() 查签名）")
-        }
-    }
-
-    /** get_autorun：读固定路径文件；不存在时返回提示（不算错误）。 */
-    private fun doGetAutorun(ctx: Context): Pair<Boolean, String> {
-        val f = runCatching { AdbBridge.autorunFile(ctx) }.getOrElse { e ->
-            return false to "ERR: 无法定位 autorun 路径: " + (e.message ?: e.toString())
-        }
-        if (!f.exists())
-            return true to ("（未设置 autorun）\n路径: " + f.absolutePath +
-                "\n用 set_autorun 写入，或在 inject_pid 里传 autorun 参数临时执行。")
-        val read = runCatching { f.readText() }
-        if (read.isFailure)
-            return false to "ERR: 读取 " + f.absolutePath + " 失败: " +
-                (read.exceptionOrNull()?.message ?: "未知错误")
-        val text = read.getOrNull().orEmpty()
-        return true to buildString {
-            append("路径: ").append(f.absolutePath).append('\n')
-            append("大小: ").append(f.length()).append(" 字节 / ")
-            append(text.length).append(" 字符\n")
-            append("--- script ---\n").append(text.trimEnd())
-        }
-    }
-
-    /** set_autorun：写固定路径文件（>1MB 拒绝，给可读错误）。 */
-    private fun doSetAutorun(ctx: Context, args: JSONObject): Pair<Boolean, String> {
-        val script = args.optString("script", "")
-        val f = runCatching { AdbBridge.autorunFile(ctx) }.getOrElse { e ->
-            return false to "ERR: 无法定位 autorun 路径: " + (e.message ?: e.toString())
-        }
-        if (script.isBlank()) {
-            if (!f.exists())
-                return true to ("autorun 本来就不存在，无需清除\n路径: " + f.absolutePath)
-            val del = runCatching { f.delete() }
-            if (del.isFailure || del.getOrDefault(false) != true)
-                return false to ("ERR: 删除 " + f.absolutePath + " 失败: " +
-                    (del.exceptionOrNull()?.message ?: "delete() 返回 false"))
-            return true to buildString {
-                append("已清除 autorun（删除文件）\n")
-                append("路径: ").append(f.absolutePath).append('\n')
-                append("以后 inject_pid / launch_and_inject 不会再自动执行它")
-            }
-        }
-        if (script.length > 1024 * 1024)
-            return false to "ERR: script 过大（" + script.length + " 字符 > 1MB 上限）"
-        val w = runCatching { f.writeText(script) }
-        if (w.isFailure)
-            return false to "ERR: 写入 " + f.absolutePath + " 失败: " +
-                (w.exceptionOrNull()?.message ?: "未知错误")
-        return true to buildString {
-            append("已保存 autorun（下次 inject_pid 成功且 agent 连上后自动执行）\n")
-            append("路径: ").append(f.absolutePath).append('\n')
-            append("大小: ").append(script.length).append(" 字符")
-        }
+    private fun autorunSpec(args: JSONObject): DebugActions.AutorunSpec = when {
+        args.optBoolean("no_autorun", false) -> DebugActions.AutorunSpec.Skip
+        args.optString("autorun", "").isNotBlank() ->
+            DebugActions.AutorunSpec.Source(args.optString("autorun", ""))
+        else -> DebugActions.AutorunSpec.Stored
     }
 }

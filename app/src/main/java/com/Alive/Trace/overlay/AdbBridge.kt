@@ -67,6 +67,7 @@ object AdbBridge {
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var acceptThread: Thread? = null
+    private val connSlots = java.util.concurrent.Semaphore(8)
     @Volatile private var running = false
     @Volatile private var lastError: String = ""
 
@@ -152,8 +153,14 @@ object AdbBridge {
                     } catch (e: Exception) {
                         break
                     }
-                    Thread { handleClient(ctx.applicationContext, sock) }
-                        .apply { isDaemon = true }.start()
+                    if (!connSlots.tryAcquire()) {
+                        runCatching { sock.close() }
+                        continue
+                    }
+                    Thread {
+                        try { handleClient(ctx.applicationContext, sock) }
+                        finally { connSlots.release() }
+                    }.apply { isDaemon = true }.start()
                 }
             }.apply { isDaemon = true; name = "adb-bridge-accept"; start() }
             "监听 127.0.0.1:$PORT"
@@ -171,8 +178,14 @@ object AdbBridge {
                     acceptThread = Thread {
                         while (running) {
                             val sock = try { ss.accept() } catch (e2: Exception) { break }
-                            Thread { handleClient(ctx.applicationContext, sock) }
-                                .apply { isDaemon = true }.start()
+                            if (!connSlots.tryAcquire()) {
+                                runCatching { sock.close() }
+                                continue
+                            }
+                            Thread {
+                                try { handleClient(ctx.applicationContext, sock) }
+                                finally { connSlots.release() }
+                            }.apply { isDaemon = true }.start()
                         }
                     }.apply { isDaemon = true; name = "adb-bridge-accept"; start() }
                     "监听 127.0.0.1:$PORT（已清理孤儿进程后重试成功）"
@@ -221,7 +234,7 @@ object AdbBridge {
             ok = runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false)
             if (ok) break
         }
-        val st = runCatching { NativeBridge.socketStatus() }.getOrDefault("")
+        val st = runCatching { NativeBridge.socketStatus() }.getOrNull().orEmpty()
         return if (ok) true to "connected ($pkg)"
         else false to "ERR: $st (目标进程里可能没有 agent，请重新注入)"
     }
@@ -263,7 +276,7 @@ object AdbBridge {
                         if (!runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false)) {
                             respond(out, false, "ERR: 未连接 agent")
                         } else {
-                            val s = runCatching { NativeBridge.socketModules() }.getOrDefault("")
+                            val s = runCatching { NativeBridge.socketModules() }.getOrNull().orEmpty()
                             respond(out, s.isNotBlank(), s)
                         }
                     }
@@ -276,9 +289,9 @@ object AdbBridge {
                     "AGENT_STATUS" -> {
                         val ok = runCatching { NativeBridge.socketIsConnected() }
                             .getOrDefault(false)
-                        val st = runCatching { NativeBridge.socketStatus() }.getOrDefault("")
+                        val st = runCatching { NativeBridge.socketStatus() }.getOrNull().orEmpty()
                         val detail = if (ok) {
-                            runCatching { NativeBridge.socketAgentStatus() }.getOrDefault("")
+                            runCatching { NativeBridge.socketAgentStatus() }.getOrNull().orEmpty()
                         } else ""
                         respond(out, true, (if (ok) "connected" else "not_connected") +
                                 (if (st.isNotBlank()) " | $st" else "") +
@@ -290,13 +303,14 @@ object AdbBridge {
                         if (pid <= 0) {
                             respond(out, false, "ERR: 需要 pid（在载荷里传数字）")
                         } else {
-                            val (ok, msg) = McpTools.injectByPid(pid)
+                            val (ok, msg) = DebugActions.injectPid(ctx, pid,
+                                autorun = DebugActions.AutorunSpec.Skip)
                             respond(out, ok, msg)
                         }
                     }
                     // 诊断：确认 App 通过 su 拿到的 uid/上下文（注入依赖 root）。
                     "SU_ID" -> respond(out, true,
-                        runCatching { NativeBridge.runSuShell("id") }.getOrDefault(""))
+                        runCatching { NativeBridge.runSuShell("id") }.getOrNull().orEmpty())
                     "GET_IDE" -> respond(out, true, ideCmd(ctx))
                     "SET_IDE" -> {
                         val body = readPayload(input)
@@ -368,29 +382,10 @@ object AdbBridge {
         if (!runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false)) {
             return "ERR: SO 通道未连接。请在手机端注入 agent 并连接（选项页 →「连接 agent」）后重试。"
         }
-        val watermark = rawLogCount()
-        val sent = runCatching { NativeBridge.socketSendLua(script) }
+        // 直接返回 agent 的响应：脚本里的 print()/log() 都在里面。
+        // （脚本可能卡在 luaMenu/prompt 上，socketSendLua 的超时已经放宽到 1 小时。）
+        return runCatching { NativeBridge.socketSendLua(script) }
             .getOrDefault("ERR: 发送失败")
-
-        var newLogs: List<String> = emptyList()
-        val deadline = System.currentTimeMillis() + 2500
-        var rounds = 0
-        while (System.currentTimeMillis() < deadline) {
-            Thread.sleep(if (rounds == 0) 100L else 120L)
-            rounds++
-            val (count, lines) = parseRawLogs()
-            if (count > watermark) {
-                newLogs = takeAfter(lines, watermark)
-                // 再等一小会儿，接住异步/延后输出的 print
-                Thread.sleep(200)
-                val (count2, lines2) = parseRawLogs()
-                if (count2 > count) newLogs = takeAfter(lines2, watermark)
-                break
-            }
-        }
-        return (listOf(sent.trim()) + newLogs)
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
     }
 
     /** 取下标 from 之后的元素（容错：from 越界时返回全部）。 */
@@ -405,7 +400,7 @@ object AdbBridge {
      * 返回 (总数, 全部日志行)。
      */
     private fun parseRawLogs(): Pair<Int, List<String>> {
-        val raw = runCatching { NativeBridge.socketLuaLogs() }.getOrDefault("")
+        val raw = runCatching { NativeBridge.socketLuaLogs() }.getOrNull().orEmpty()
         if (raw.isBlank()) return 0 to emptyList()
         val all = raw.split('\n').map { it.trimEnd('\r') }
         val count = all.firstOrNull()?.trim()?.toIntOrNull() ?: 0

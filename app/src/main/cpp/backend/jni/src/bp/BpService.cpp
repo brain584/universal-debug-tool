@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <sstream>
 
@@ -150,7 +151,9 @@ void BpService::Start(int pid) {
         SetStatus("错误: 无法启动断点服务（su 失败？）");
         return;
     }
+    { std::lock_guard<std::mutex> lock(m_mu); m_captureRings.clear(); m_captureBytes = 0; m_captureEvictedRecords = 0; m_perfLost = 0; }
     m_pid.store(pid);
+    m_lastPid.store(pid);
     m_running.store(true);
     SetStatus("启动中...");
     m_thread = std::thread(&BpService::ReadLoop, this);
@@ -184,6 +187,9 @@ bool BpService::Spawn(int pid) {
         return false;
     }
     if (child == 0) {
+        // 独立进程组：停止时可以整组干掉（sh → su → injector），
+        // 否则只杀掉 sh，injector 会残留并且继续往旧管道写命中。
+        setpgid(0, 0);
         dup2(to_child[0], STDIN_FILENO);
         dup2(from_child[1], STDOUT_FILENO);
         close(to_child[0]); close(to_child[1]);
@@ -191,6 +197,7 @@ bool BpService::Spawn(int pid) {
         execl("/system/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
         _exit(127);
     }
+    setpgid(child, child);   // 父进程也设一次，消除竞态
 
     close(to_child[0]);
     close(from_child[1]);
@@ -203,11 +210,21 @@ bool BpService::Spawn(int pid) {
 void BpService::Stop() {
     if (m_thread.joinable()) {
         m_running.store(false);
-        if (m_child > 0) kill(m_child, SIGTERM);
+        // 1) 先礼貌退出：服务端收到 quit 会关掉所有 perf_event，之后不再产生命中
+        if (m_write_fd >= 0) {
+            const char q[] = "quit\n";
+            (void)!write(m_write_fd, q, sizeof(q) - 1);
+            ::usleep(50 * 1000);
+        }
+        if (m_child > 0) {
+            kill(m_child, SIGTERM);
+            kill(-m_child, SIGTERM);   // 整组（sh/su/injector）
+        }
         if (m_write_fd >= 0) close(m_write_fd);   // 子进程 stdin 到达 EOF
         m_write_fd = -1;
         m_thread.join();
         if (m_child > 0) {
+            kill(-m_child, SIGKILL);   // 收尾：确保没有残留进程继续记命中
             int st = 0;
             waitpid(m_child, &st, WNOHANG);   // 如果子进程已退出则回收
         }
@@ -249,21 +266,28 @@ void BpService::ReadLoop() {
         return;
     }
 
-    char buf[4096];
+    // 64 KiB reads with a short poll interval: a hot breakpoint can emit
+    // tens of KiB per second, and the old 4 KiB/300 ms loop could never
+    // drain it, leaving the root service blocked on write.
+    char buf[65536];
     std::string pending;
     while (m_running.load()) {
         struct pollfd pfd;
         pfd.fd = m_read_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        int rc = poll(&pfd, 1, 300);
+        int rc = poll(&pfd, 1, 20);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (rc == 0) continue;
-        if (pfd.revents & (POLLHUP | POLLERR)) break;
-        if (!(pfd.revents & POLLIN)) continue;
+        // A pipe can report POLLIN and POLLHUP together. Drain the final
+        // complete capture lines before treating the service as disconnected.
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+            continue;
+        }
 
         ssize_t n = read(m_read_fd, buf, sizeof(buf) - 1);
         if (n <= 0) break;
@@ -275,9 +299,75 @@ void BpService::ReadLoop() {
             std::string line = pending.substr(0, nl);
             pending.erase(0, nl + 1);
             if (line.empty()) continue;
-            LOGI("bp line: %s", line.c_str());
+            if (line.rfind("CAPTURE ", 0) != 0) LOGI("bp line: %s", line.c_str());
 
-            if (line.rfind("HIT ", 0) == 0) {
+            if (line.rfind("CAPACK ", 0) == 0) {
+                std::istringstream response(line.substr(7));
+                uint64_t token = 0; response >> token;
+                std::string text; std::getline(response >> std::ws, text);
+                {
+                    std::lock_guard<std::mutex> lock(m_captureReplyMu);
+                    m_captureReplyToken = token;
+                    m_captureReply = text;
+                }
+                m_captureReplyCv.notify_all();
+            } else if (line.rfind("CAPDROP ", 0) == 0) {
+                unsigned long long address = 0, count = 0;
+                if (sscanf(line.c_str() + 8, "%llx %llu", &address, &count) == 2) {
+                    std::lock_guard<std::mutex> lock(m_mu);
+                    m_captureRateDropped += count;
+                }
+            } else if (line.rfind("CAPLOST ", 0) == 0) {
+                std::istringstream message(line.substr(8));
+                uint64_t address = 0, count = 0;
+                if (message >> address >> count) {
+                    std::lock_guard<std::mutex> lock(m_mu);
+                    m_perfLost += count;
+                }
+            } else if (line.rfind("CAPTURE ", 0) == 0) {
+                uint64_t address = 0;
+                const auto start = line.find(" bp=0x");
+                if (start != std::string::npos && ParseHex64(line.substr(start + 4,
+                        line.find(' ', start + 4) - start - 4), address)) {
+                    std::lock_guard<std::mutex> lock(m_mu);
+                    if (!m_captureRings.count(address) && m_captureRings.size() >= 16) {
+                        auto oldest = m_captureRings.begin();
+                        for (auto it = m_captureRings.begin(); it != m_captureRings.end(); ++it) {
+                            if (it->second.lines.empty()) { oldest = it; break; }
+                            if (!oldest->second.lines.empty() &&
+                                strtoull(it->second.lines.back().c_str() + 12, nullptr, 10) <
+                                strtoull(oldest->second.lines.back().c_str() + 12, nullptr, 10)) oldest = it;
+                        }
+                        for (const auto& old : oldest->second.lines) m_captureBytes -= old.size() + 1;
+                        m_captureEvictedRecords += oldest->second.lines.size() + oldest->second.overwritten;
+                        m_captureRings.erase(oldest);
+                    }
+                    {
+                        auto& ring = m_captureRings[address];
+                        ring.pid = m_pid.load();
+                        ring.lines.push_back(line);
+                        m_captureBytes += line.size() + 1;
+                        if (ring.lines.size() > 4096) {
+                            m_captureBytes -= ring.lines.front().size() + 1;
+                            ring.lines.pop_front(); ++ring.overwritten;
+                        }
+                        // Keep UIREQ / logAll responses below the encrypted socket's 1 MiB cap.
+                        while (m_captureBytes > 8 * 1024 * 1024) {
+                            auto oldest = m_captureRings.end();
+                            uint64_t sequence = UINT64_MAX;
+                            for (auto it = m_captureRings.begin(); it != m_captureRings.end(); ++it) {
+                                if (it->second.lines.empty()) continue;
+                                const auto n = strtoull(it->second.lines.front().c_str() + 12, nullptr, 10);
+                                if (n < sequence) { sequence = n; oldest = it; }
+                            }
+                            if (oldest == m_captureRings.end()) break;
+                            auto& evicted = oldest->second;
+                            m_captureBytes -= evicted.lines.front().size() + 1;
+                            evicted.lines.pop_front(); ++evicted.overwritten;
+                        }
+                    }
+                }
+            } else if (line.rfind("HIT ", 0) == 0) {
                 BpHit hit;
                 if (ParseHitLine(line, hit)) {
                     // 反汇编**始终以 hit.pc 为基准**（真实命中指令地址；
@@ -310,8 +400,9 @@ void BpService::ReadLoop() {
                         auto key = std::make_tuple(hit.addr, hit.bp_type,
                                                    hit.bp_len);
                         hit.counter = ++m_counts[key];
-                        m_hits.push_back(std::move(hit));
-                        if (m_hits.size() > 200) m_hits.pop_front();
+                        auto& ring = m_hitRings[key];
+                        ring.push_back(std::move(hit));
+                        if (ring.size() > 40) ring.pop_front();
                     }
                 }
             } else if (line.rfind("ERR ", 0) == 0) {
@@ -332,19 +423,65 @@ void BpService::ReadLoop() {
     m_running.store(false);
 }
 
-void BpService::ClearHits() {
+void BpService::ForgetAddr(uintptr_t addr) {
     std::lock_guard<std::mutex> lk(m_mu);
-    m_hits.clear();
+    for (auto it = m_counts.begin(); it != m_counts.end();) {
+        if ((uintptr_t)std::get<0>(it->first) == addr) it = m_counts.erase(it);
+        else ++it;
+    }
+    for (auto it = m_hitRings.begin(); it != m_hitRings.end();) {
+        if ((uintptr_t)std::get<0>(it->first) == addr) it = m_hitRings.erase(it);
+        else ++it;
+    }
+    auto capture = m_captureRings.find(addr);
+    if (capture != m_captureRings.end()) {
+        for (const auto& line : capture->second.lines) m_captureBytes -= line.size() + 1;
+        m_captureRings.erase(capture);
+    }
+}
+
+void BpService::ClearHits() {
+    // 命中环形与「每个断点小环」一起清（下面原有代码继续清 m_hits 的历史字段）
+
+    std::lock_guard<std::mutex> lk(m_mu);
+    m_hitRings.clear();
     m_counts.clear();
+    m_captureRings.clear();
+    m_captureBytes = 0;
+    m_captureEvictedRecords = 0;
+    m_perfLost = 0;
+    m_captureRateDropped = 0;
 }
 
 std::vector<BpHit> BpService::Hits() const {
     std::vector<BpHit> out;
     std::lock_guard<std::mutex> lk(m_mu);
-    out.reserve(m_hits.size());
-    for (const BpHit& h : m_hits) out.push_back(h);
+    // 合并各断点的环形（组内保持时间顺序）
+    size_t total = 0;
+    for (const auto& kv : m_hitRings) total += kv.second.size();
+    out.reserve(total);
+    for (const auto& kv : m_hitRings)
+        for (const BpHit& h : kv.second) out.push_back(h);
     return out;
 }
+
+std::string BpService::CountsText() const {
+    std::lock_guard<std::mutex> lk(m_mu);
+    std::string out;
+    char line[96];
+    for (const auto& kv : m_counts) {
+        const uintptr_t addr = std::get<0>(kv.first);
+        const int type = std::get<1>(kv.first);
+        const int len  = std::get<2>(kv.first);
+        const char* t = (type == 1) ? "r" : (type == 2) ? "w" : (type == 3) ? "rw" : "x";
+        snprintf(line, sizeof(line), "%llx|%s|%d|%d\n",
+                 (unsigned long long)addr, t, len, kv.second);
+        out += line;
+    }
+    return out;
+}
+
+int BpService::LastTargetPid() const { return m_lastPid.load(); }
 
 std::string BpService::Status() const {
     std::lock_guard<std::mutex> lk(m_mu);
@@ -364,4 +501,123 @@ void BpService::SetStatus(const std::string& s) {
 void BpService::SetLastLine(const std::string& s) {
     std::lock_guard<std::mutex> lk(m_mu);
     m_last_line = s;
+}
+
+static bool ValidConditionText(const std::string& text);
+
+std::string BpService::ConfigureCapture(uintptr_t addr, const std::string& reg, int64_t offset,
+                                       int size, const std::string& condition) {
+    if (!ValidConditionText(condition)) return "ERR condition must be <=256 bytes without whitespace";
+    if (!addr || size < 0 || size > 1024) return "ERR capture size must be 0..1024 and address must be nonzero";
+    if (reg.empty() || reg.size() > 4 || reg.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos)
+        return "ERR invalid register";
+    std::unique_lock<std::mutex> command(m_captureCommandMu);
+    if (!IsRunning()) return "ERR breakpoint service not running; start it first";
+    std::unique_lock<std::mutex> reply(m_captureReplyMu);
+    const auto token = ++m_captureToken;
+    m_captureReplyToken = 0;
+    std::string text;
+    char head[160];
+    snprintf(head, sizeof(head), "capture %llx %s %lld %d %llu",
+        (unsigned long long)addr, reg.c_str(), (long long)offset, size, (unsigned long long)token);
+    text = head;
+    if (!condition.empty()) { text += ' '; text += condition; }
+    Send(text);
+    if (!m_captureReplyCv.wait_for(reply, std::chrono::milliseconds(2500),
+            [&] { return m_captureReplyToken == token; })) return "ERR capture configuration timed out";
+    return m_captureReply;
+}
+
+std::string BpService::ConfigRequest(const std::string& verb, uintptr_t addr, const std::string& args) {
+    if (!addr) return "ERR address must be nonzero";
+    std::unique_lock<std::mutex> command(m_captureCommandMu);
+    if (!IsRunning()) return "ERR breakpoint service not running; start it first";
+    std::unique_lock<std::mutex> reply(m_captureReplyMu);
+    const auto token = ++m_captureToken;
+    m_captureReplyToken = 0;
+    char head[160];
+    snprintf(head, sizeof(head), "%s %llx %llu", verb.c_str(),
+             (unsigned long long)addr, (unsigned long long)token);
+    Send(std::string(head) + (args.empty() ? "" : " " + args));
+    if (!m_captureReplyCv.wait_for(reply, std::chrono::milliseconds(2500),
+            [&] { return m_captureReplyToken == token; })) return "ERR configuration timed out; query state before retry";
+    return m_captureReply;
+}
+
+static bool ValidConditionText(const std::string& text) {
+    return text.size() <= 256 && text.find_first_of(" \t\r\n") == std::string::npos &&
+           text.find('\0') == std::string::npos;
+}
+
+std::string BpService::ConfigureCondition(uintptr_t addr, const std::string& condition) {
+    if (!ValidConditionText(condition)) return "ERR condition must be <=256 bytes without whitespace";
+    if (condition == "-") return "ERR use empty string to clear condition";
+    return ConfigRequest("condition", addr, condition.empty() ? "-" : condition);
+}
+
+std::string BpService::QueryConfig(uintptr_t addr) { return ConfigRequest("config", addr, ""); }
+
+std::string BpService::SetChecked(uintptr_t addr, const std::string& type, int len) {
+    if (type != "x" && type != "r" && type != "w" && type != "rw") return "ERR invalid breakpoint type";
+    if (len != 1 && len != 2 && len != 4 && len != 8) return "ERR length must be 1/2/4/8";
+    return ConfigRequest("setchecked", addr, type + " " + std::to_string(len));
+}
+
+std::string BpService::CaptureLogs(int targetPid, int max, int skip) const {
+    std::lock_guard<std::mutex> lock(m_mu);
+    std::string result;
+    if ((m_captureEvictedRecords || m_perfLost || m_captureRateDropped) &&
+        (targetPid <= 0 || targetPid == m_lastPid.load())) {
+        result = "BP_CAPTURE evicted_records=" + std::to_string(m_captureEvictedRecords) +
+                 " perf_lost=" + std::to_string(m_perfLost) +
+                 " rate_dropped=" + std::to_string(m_captureRateDropped) + "\n";
+    }
+    struct Row { uint64_t seq; const std::string* line; };
+    std::vector<Row> rows;
+    for (const auto& item : m_captureRings) {
+        const auto& ring = item.second;
+        if (targetPid > 0 && ring.pid != targetPid) continue;
+        char header[160];
+        snprintf(header, sizeof(header),
+            "BP_CAPTURE pid=%d bp=0x%llx kept=%zu overwritten=%llu capacity=4096 total_budget=8388608\n",
+            ring.pid, (unsigned long long)item.first, ring.lines.size(),
+            (unsigned long long)ring.overwritten);
+        result += header;
+        for (const auto& line : ring.lines) {
+            const auto p = line.find("seq=");
+            rows.push_back(Row{p == std::string::npos ? 0 : strtoull(line.c_str() + p + 4, nullptr, 10), &line});
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.seq < b.seq; });
+    const int clampedMax = max <= 0 ? 200 : std::min(max, 4096);
+    const int clampedSkip = std::max(skip, 0);
+    const int end = std::max(0, int(rows.size()) - clampedSkip);
+    const int begin = std::max(0, end - clampedMax);
+    int first = end;
+    size_t bytes = result.size();
+    for (int i = end - 1; i >= begin; --i) {
+        const auto& line = *rows[size_t(i)].line;
+        if (bytes + line.size() + 1 > 768 * 1024) break;
+        bytes += line.size() + 1;
+        first = i;
+    }
+    for (int i = first; i < end; ++i) { result += *rows[size_t(i)].line; result += '\n'; }
+    if (first > begin) result += "BP_CAPTURE truncated, use bpLogs(max, skip) to page\n";
+    return result;
+}
+
+void BpService::ClearCaptureLogs(int targetPid) {
+    std::lock_guard<std::mutex> lock(m_mu);
+    if (targetPid <= 0 || targetPid == m_lastPid.load()) {
+        m_captureEvictedRecords = 0;
+        m_perfLost = 0;
+        m_captureRateDropped = 0;
+    }
+    for (auto it = m_captureRings.begin(); it != m_captureRings.end();) {
+        if (targetPid <= 0 || it->second.pid == targetPid) {
+            for (const auto& line : it->second.lines) m_captureBytes -= line.size() + 1;
+            it = m_captureRings.erase(it);
+        }
+        else ++it;
+    }
 }

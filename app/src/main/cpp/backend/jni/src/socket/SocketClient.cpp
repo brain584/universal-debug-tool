@@ -390,6 +390,58 @@ void SocketClient::RecvLoop(int fd) {
         std::string msg;
         if (!RecvMessage(fd, msg, m_key, nonce_s2c, recv_counter)) break;
 
+        if (msg.rfind("LUADONE ", 0) == 0) {
+            // "LUADONE <id>\n<输出>"
+            int id = 0;
+            size_t sp = msg.find(' ');
+            if (sp != std::string::npos) id = atoi(msg.c_str() + sp + 1);
+            size_t nl = msg.find('\n');
+            std::string body = (nl == std::string::npos) ? std::string() : msg.substr(nl + 1);
+            std::function<void(int, const std::string&)> h;
+            {
+                std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+                h = m_luadone_handler;
+            }
+            if (h) h(id, body);
+            continue;
+        }
+        if (msg.rfind("LUAPAUSE ", 0) == 0 || msg.rfind("LUARESUME ", 0) == 0) {
+            bool paused = (msg.rfind("LUAPAUSE", 0) == 0);
+            int id = atoi(msg.c_str() + 9);
+            std::function<void(int, bool)> h;
+            {
+                std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+                h = m_luapause_handler;
+            }
+            if (h) h(id, paused);
+            continue;
+        }
+        if (msg.rfind("LUAOUT ", 0) == 0) {
+            // "LUAOUT <id> <文本>"
+            size_t s1 = 7;
+            size_t s2 = msg.find(' ', s1);
+            int id = (s2 == std::string::npos) ? 0 : atoi(msg.c_str() + s1);
+            std::string text = (s2 == std::string::npos) ? msg.substr(s1)
+                                                         : msg.substr(s2 + 1);
+            std::function<void(int, const std::string&)> h;
+            {
+                std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+                h = m_luaout_handler;
+            }
+            if (h) h(id, text);
+            continue;
+        }
+        if (msg.rfind("UIREQ ", 0) == 0) {
+            // agent 侧脚本要弹菜单/输入框：不能在这里阻塞，丢给 App 主线程。
+            std::function<void(const std::string&)> h;
+            {
+                std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+                h = m_ui_handler;
+            }
+            if (h) h(msg);
+            else LOGI("UIREQ 无处理器，忽略");
+            continue;
+        }
         if (msg.rfind("EVENT ", 0) == 0) {
             std::string ev = msg.substr(6);
             LOGI("event: %s", ev.c_str());
@@ -460,6 +512,8 @@ std::string SocketClient::SocketName() const {
 }
 
 std::string SocketClient::SendCommand(const std::string& cmd, int timeoutMs) {
+    // 响应槽只有一个，命令必须串行（lua 现在立即回执，很快就放锁）
+    std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
     {
         std::lock_guard<std::mutex> lk(m_resp_mutex);
         m_resp_ready = false;
@@ -477,11 +531,39 @@ std::string SocketClient::SendCommand(const std::string& cmd, int timeoutMs) {
     }
 
     std::unique_lock<std::mutex> lk(m_resp_mutex);
-    if (!m_resp_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                            [this] { return m_resp_ready; })) {
-        return "错误: 响应超时";
-    }
-    return m_resp_text;
+    bool ok = m_resp_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
+                                 [this] { return m_resp_ready; });
+    return ok ? m_resp_text : "错误: 响应超时";
+}
+
+bool SocketClient::SendRaw(const std::string& cmd) {
+    std::lock_guard<std::mutex> lk(m_io_mutex);
+    if (m_fd < 0) return false;
+    uint8_t n[12];
+    DirectionNonce(m_nonce, false, n);
+    int sfd = (m_relay_write >= 0) ? m_relay_write : m_fd;
+    return SendMessage(sfd, reinterpret_cast<const uint8_t*>(cmd.data()),
+                       cmd.size(), m_key, n, m_send_counter);
+}
+
+void SocketClient::SetUiRequestHandler(std::function<void(const std::string&)> h) {
+    std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+    m_ui_handler = std::move(h);
+}
+
+void SocketClient::SetLuaOutputHandler(std::function<void(int, const std::string&)> h) {
+    std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+    m_luaout_handler = std::move(h);
+}
+
+void SocketClient::SetLuaPauseHandler(std::function<void(int, bool)> h) {
+    std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+    m_luapause_handler = std::move(h);
+}
+
+void SocketClient::SetLuaDoneHandler(std::function<void(int, const std::string&)> h) {
+    std::lock_guard<std::mutex> lk(m_ui_handler_mutex);
+    m_luadone_handler = std::move(h);
 }
 
 bool SocketClient::IsConnected() const { return m_connected.load(); }

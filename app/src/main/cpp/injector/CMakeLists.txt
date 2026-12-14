@@ -36,6 +36,7 @@ set(SOURCES
     src/Utils.cpp
     src/SolistHider.cpp
     src/ProcessMonitor.cpp
+    src/MemEngine.cpp
 )
 
 add_executable(injector ${SOURCES})

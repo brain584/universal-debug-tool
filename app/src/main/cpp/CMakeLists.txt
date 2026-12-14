@@ -79,6 +79,10 @@ target_link_options(agent PRIVATE
 add_library(unversaldebugtool SHARED
     native-lib.cpp
     overlay_bridge.cpp
+    # 客户端本地 Lua 运行时（不注入也能跑日志相关 API）
+    locallua.cpp
+    # Lua 文件读写（本地直接调用 / agent 经 socket 桥接；根权限回退）
+    script_io.cpp
     ${BACKEND_SRC}/socket/SocketClient.cpp
     ${BACKEND_SRC}/bp/BpService.cpp
     # MemorySearch：内存读写 / 搜索库（MIT，已去除 Keystone 依赖）
@@ -93,6 +97,7 @@ add_library(unversaldebugtool SHARED
 )
 
 target_include_directories(unversaldebugtool PRIVATE
+    ${CPP_ROOT}/agent/jni/luajit/include
     ${BACKEND_SRC}
     ${BACKEND_SRC}/ui
     ${BACKEND_ROOT}/jni/memsearch
@@ -114,11 +119,16 @@ target_sources(unversaldebugtool PRIVATE ${ASMJIT_SOURCES})
 target_compile_definitions(unversaldebugtool PRIVATE
     ASMJIT_STATIC
     ASMJIT_NO_X86
+    # 与 agent 用同一份 libluajit.a，宏必须一致，否则结构体布局对不上
+    LUAJIT_ENABLE_GC64
+    LUAJIT_ENABLE_LUA52COMPAT
 )
 
 target_link_libraries(unversaldebugtool
     # Capstone：本地反汇编（不占用 socket 通道）
     ${BACKEND_ROOT}/jni/capstone/lib/${ANDROID_ABI}/libcapstone.a
+    # LuaJIT：客户端本地脚本运行时（与 agent 同一份静态库）
+    ${CPP_ROOT}/agent/jni/luajit/lib/${ANDROID_ABI}/libluajit.a
     # Android 系统库
     log
     m

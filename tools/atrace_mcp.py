@@ -10,14 +10,14 @@ Cursor、以及任何支持 stdio MCP 的客户端里。工具的实际执行发
     电脑 MCP 客户端 ──stdio JSON-RPC──> 本脚本 ──adb forward──> 手机 App ──> agent/LuaJIT
 
 =============================== 两种模式 =====================================
-  --mode phone  （默认）必须连着手机；工具实时转发到手机执行。
+  --mode phone  必须连着手机；工具实时转发到手机执行。
   --mode local  不连手机，只提供本机工具（目前是 local_info），
                 用于"没插 USB 时也能先跑起来"；手机工具会明确报不可用。
-  --mode auto   先试手机，连不上就退到 local。
+  --mode auto   （默认）先试手机，离线时展示缓存目录；后续请求自动重试连接。
 
 用户要求「未连 USB 时依旧可以自由选择手机本地 mcp 或电脑 mcp」：
   · 电脑 mcp  = 本脚本（工具在电脑侧转发/执行）
-  · 手机本地  = 需要在手机侧有 MCP 运行时（本轮未实现，见 HANDOFF 的遗留项）
+  · 手机本地  = App 工具界面直接调用共享工具目录，无需 USB；也可启用手机 MCP HTTP 通道
 
 =============================== 配置示例（Claude Desktop）====================
   "mcpServers": {
@@ -56,6 +56,10 @@ PROTOCOL_VERSION = "2024-11-05"
 # 与 atrace_lua.py 里的 Bridge 相同协议；这里单独实现一份，让 MCP 服务可以独立部署。
 
 
+class ToolCallError(RuntimeError):
+    """手机已完整返回 ERR；连接仍可复用，不应当作传输断线处理。"""
+
+
 class PhoneBridge:
     def __init__(self, port, timeout=20.0):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
@@ -84,28 +88,31 @@ class PhoneBridge:
         n = int(self._line())
         body = self._exact(n).decode("utf-8", "replace")
         if head == "ERR":
-            raise RuntimeError(body)
+            raise ToolCallError(body)
         return body
 
     def cmd(self, name):
         self.sock.sendall((name + "\n").encode())
         return self._recv()
 
-    def cmd_body(self, name, text):
+    def cmd_body(self, name, text, response_timeout=None):
         b = text.encode()
         self.sock.sendall((name + "\n%d\n" % len(b)).encode() + b)
-        return self._recv()
+        if response_timeout is None:
+            return self._recv()
+        previous = self.sock.gettimeout()
+        self.sock.settimeout(response_timeout)
+        try:
+            return self._recv()
+        finally:
+            self.sock.settimeout(previous)
 
     def close(self):
-        try:
-            self.cmd("QUIT")
-        except Exception:
-            pass
+        # 不等待 QUIT 响应：超时/断线后的缓冲 reader 不可再用。
         try:
             self.f.close()
+        finally:
             self.sock.close()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------- 工具清单
@@ -138,6 +145,14 @@ class McpServer:
         self.bridge = None
         self.tools = []
 
+    def drop_bridge(self):
+        br, self.bridge = self.bridge, None
+        if br:
+            try:
+                br.close()
+            except Exception:
+                pass
+
     # -- 连接手机 --
     def ensure_bridge(self):
         if self.bridge:
@@ -155,10 +170,9 @@ class McpServer:
             self.bridge.cmd("PING")
             return self.bridge
         except Exception as e:
-            self.bridge = None
+            self.drop_bridge()
             if self.mode == "auto":
-                self.log("连不上手机(%s)，退到 local 模式" % e)
-                self.mode = "local"
+                self.log("连不上手机(%s)，本次离线；下次请求重新尝试连接" % e)
                 return None
             raise
 
@@ -173,17 +187,41 @@ class McpServer:
     def _cache_path(self):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), self.CACHE_FILE)
 
+    @staticmethod
+    def _validate_catalog(data):
+        if not isinstance(data, list) or not data:
+            raise ValueError("工具目录必须是非空数组")
+        names = set()
+        for tool in data:
+            if not isinstance(tool, dict):
+                raise ValueError("工具条目必须是对象")
+            name = tool.get("name")
+            schema = tool.get("inputSchema", {})
+            if not isinstance(name, str) or not name or name in names:
+                raise ValueError("工具名称为空或重复: %r" % name)
+            if (not isinstance(tool.get("description"), str) or
+                    not isinstance(schema, dict) or schema.get("type") != "object" or
+                    not isinstance(schema.get("properties"), dict) or
+                    not isinstance(schema.get("required"), list) or
+                    any(not isinstance(k, str) or k not in schema["properties"]
+                        for k in schema["required"])):
+                raise ValueError("工具 schema 不合法: %s" % name)
+            names.add(name)
+        return data
+
     def _load_cache(self):
         try:
             with open(self._cache_path(), encoding="utf-8-sig") as f:
                 data = json.load(f)
-            if isinstance(data, list) and data:
-                return data
+            return self._validate_catalog(data)
         except Exception:
             pass
         return None
 
     def list_tools(self):
+        if self.mode == "local":
+            self.tools = LOCAL_TOOLS
+            return self.tools
         br = None
         try:
             br = self.ensure_bridge()
@@ -191,8 +229,8 @@ class McpServer:
             self.log("手机不可用: %s" % e)
         if br:
             try:
-                self.tools = json.loads(br.cmd("TOOL_LIST"))
-                if isinstance(self.tools, list) and self.tools:
+                self.tools = self._validate_catalog(json.loads(br.cmd("TOOL_LIST")))
+                if self.tools:
                     try:   # 缓存最近一次工具清单，供离线时展示
                         with open(self._cache_path(), "w", encoding="utf-8") as f:
                             json.dump(self.tools, f, ensure_ascii=False, indent=1)
@@ -200,6 +238,7 @@ class McpServer:
                         pass
                     return self.tools
             except Exception as e:
+                self.drop_bridge()
                 self.log("TOOL_LIST 失败（App 的「MCP 工具通道」可能没开）: %s" % e)
         cached = self._load_cache()
         if cached:
@@ -211,6 +250,16 @@ class McpServer:
 
     # -- tools/call --
     def call_tool(self, name, args):
+        if not isinstance(name, str) or not name:
+            return "ERR: 工具 name 必须是非空字符串"
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return "ERR: arguments 必须是 JSON 对象"
+        if name == "local_info":
+            return "mode=%s\npython=%s\nplatform=%s\nphone_tools=%s" % (
+                self.mode, sys.version.split()[0], sys.platform,
+                "unavailable" if self.mode == "local" else "on-demand")
         try:
             br = self.ensure_bridge()
         except Exception:
@@ -218,16 +267,18 @@ class McpServer:
         if br:
             try:
                 req = json.dumps({"name": name, "args": args or {}}, ensure_ascii=False)
-                return br.cmd_body("TOOL_CALL", req)
+                # Local Lua can wait up to 45 seconds for a menu or prompt.
+                response_timeout = 60.0 if name == "run_lua" else None
+                return br.cmd_body("TOOL_CALL", req, response_timeout)
+            except ToolCallError as e:
+                return "ERR: 手机端调用失败: %s" % e
             except Exception as e:
-                return ("ERR: 手机端调用失败: %s\n"
+                # 超时、EOF 或坏帧后的 reader 不可复用；下一请求重连，不重放调用。
+                self.drop_bridge()
+                return ("ERR: 手机端通信失败: %s\n"
                         "提示：确认 App 选项页已打开「MCP 工具通道」，且 "
-                        "adb forward tcp:%d tcp:%d 生效，目标进程已注入并连接 agent。"
+                        "adb forward tcp:%d tcp:%d 生效；仅目标进程工具需要注入 agent。"
                         % (e, self.port, self.port))
-        # local 模式：只提供本机工具
-        if name == "local_info":
-            return "mode=local\npython=%s\nplatform=%s\nphone_tools=unavailable(未连接 USB)" % (
-                sys.version.split()[0], sys.platform)
         return ("ERR: 手机未连接，工具 %s 暂不可用。\n"
                 "请插上 USB，在 App 选项页打开「MCP 工具通道」，重新执行一次 tools/list。"
                 % name)
@@ -256,7 +307,7 @@ class McpServer:
             return ok({"tools": self.list_tools()})
         if method == "tools/call":
             name = params.get("name", "")
-            args = params.get("arguments") or {}
+            args = params.get("arguments")
             text = self.call_tool(name, args)
             is_error = text.startswith("ERR")
             return ok({
@@ -321,7 +372,7 @@ def selftest(port, adb):
 def main():
     ap = argparse.ArgumentParser(description="ATrace MCP 服务（stdio）")
     ap.add_argument("--mode", choices=["phone", "local", "auto"], default="auto",
-                    help="phone=只连手机；local=只本机；auto=先手机后本机（默认）")
+                    help="phone=只连手机；local=仅 local_info；auto=优先手机，离线展示缓存且后续请求重连（默认）")
     ap.add_argument("--port", type=int, default=None,
                     help="adb 转发端口（默认取 pc_config.ini 或 %d）" % PORT_DEFAULT)
     ap.add_argument("--adb", default=None)

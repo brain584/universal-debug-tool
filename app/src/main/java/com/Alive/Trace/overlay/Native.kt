@@ -12,6 +12,10 @@ object NativeBridge {
     external fun scanProcesses(): String
     external fun injectPkg(pkg: String): String
     external fun injectPid(pid: Int): String
+    /** 按包名解析"主进程" pid（排除反作弊 fork 的同名子进程 / usap 池进程）。 */
+    external fun resolveAppPid(pkg: String): Int
+    /** 一条 su 完成 拉起+等pid+注入（压注入时序用）。 */
+    external fun launchAndInjectFast(pkg: String, component: String, flags: String): String
     /**
      * extraArgs 直接拼给注入器，例如 " -m -H -C"（memfd / hide-maps / dlclose-hide）。
      * 支持开关：-m memfd、-H hide-maps、-S hide-solist、-C dlclose-hide、
@@ -47,7 +51,24 @@ object NativeBridge {
     external fun memPage(pid: Int, addr: Long, rows: Int): String
     external fun memRegions(pid: Int): String
     external fun memWrite(pid: Int, addr: Long, data: ByteArray): Boolean
+    // ── 内存引擎（GG 同款：root 子进程 --engine，不注入目标）──
+    /** 当前持有 agent socket 的进程列表："AGENT <pid> <name>" 行 + "OK n"。 */
+    external fun engineAgents(): String
+    /** 杀进程（优先走 root 引擎）。 */
+    external fun killPid(pid: Int): Boolean
+    /** 通用 socket 命令（同步返回 agent 响应）。 */
+    external fun socketCmd(cmd: String): String
+
+    external fun engineStart(pid: Int): Boolean
+    external fun engineRunning(): Boolean
+    external fun engineStop()
+    external fun engineExec(cmd: String): String
+
     external fun searchCount(): Int
+    /** 搜索进度百分比（0..100）。 */
+    external fun searchProgress(): Int
+    /** 取消正在跑的搜索（已找到的保留）。 */
+    external fun searchCancel()
     external fun searchStatus(): String
     external fun searchRunning(): Boolean
     external fun searchReset()
@@ -55,6 +76,10 @@ object NativeBridge {
     external fun searchStart(pid: Int, type: Int, value: String, areas: IntArray)
     external fun fuzzyStart(pid: Int, type: Int, areas: IntArray)
     external fun fuzzyFilter(op: Int)
+    /** 模糊快照是否就绪（初始化后结果集为空，不能用 count 判断）。 */
+    external fun fuzzyReady(): Boolean
+    /** 把模糊快照落成结果集（初始化后立刻显示地址）。 */
+    external fun fuzzyDump()
     external fun searchRefine(type: Int, value: String)
     external fun socketSetTarget(pkg: String)
     external fun socketConnect()
@@ -62,21 +87,54 @@ object NativeBridge {
     external fun socketIsConnected(): Boolean
     external fun socketStatus(): String
     external fun socketSendLua(script: String): String
+    /** 注册悬浮窗 UI 请求回调（agent 的 luaMenu/prompt 会走这里）。 */
+    external fun setUiCallback()
+    // ── Lua 脚本文件读写（App 权限直连，失败自动走 root；见 cpp/script_io.cpp）──
+    /** 读文件，返回 JSON：{ok,size,truncated,data(base64)} 或 {ok:false,err}。 */
+    external fun fileReadJson(path: String, offset: Long, size: Int): String
+    /** 写/追加文件，返回 JSON：{ok,written} 或 {ok:false,err}。 */
+    external fun fileWriteJson(path: String, data: ByteArray, append: Boolean): String
+    external fun fileExists(path: String): Boolean
+    /** 只发不等：菜单/输入框的答复（agent 对 uiresult 不回包）。 */
+    external fun socketSendRaw(cmd: String): Boolean
     external fun socketAlloc(size: Long, prot: String): String
     external fun socketModules(): String
+    /** 不注入 agent 也能查模块（走 root 引擎读 maps）。 */
+    external fun engineModules(pid: Int): String
     external fun allocRemote(pid: Int, size: Long, prot: String): String
     external fun memDisasm(bytes: ByteArray): String
 
     /** 批量反汇编：返回每行 "addr|bytes|text"。 */
     external fun memDisasmBlock(base: Long, bytes: ByteArray): String
+    /** 反汇编宽松解码开关（true=不合法指令也照字面解出来并标红）。 */
+    external fun setDisasmLenient(on: Boolean)
+    /** 崩溃取证：把一行打点写进 /sdcard/rbwork/atrace_trace.log。 */
+    external fun trace(msg: String)
+    /** 在 App 进程内执行 LuaJIT。源码和输出使用 UTF-8 字节传过 JNI。 */
+    fun runLuaLocal(script: String, restricted: Boolean = false): String =
+        runLuaLocalBytes(script.encodeToByteArray(), restricted).decodeToString()
+    private external fun runLuaLocalBytes(script: ByteArray, restricted: Boolean): ByteArray
+    /** 清空本地日志池（注入成功时调用；进程死亡不调用）。 */
+    external fun clearLocalLogs()
     external fun asmWrite(pid: Int, addr: Long, text: String): String
+    /** 只汇编不写入：返回 "OK n 字节" 或 "错误: ..."。 */
+    external fun asmAssemble(text: String): String
+    external fun asmBytes(text: String): ByteArray?
     external fun bpStart(pid: Int)
     external fun bpStop()
     external fun bpIsRunning(): Boolean
     external fun bpStatus(): String
     external fun bpSet(addr: Long, type: String, len: Int)
+    /** Token-correlated service ACK; ERR includes parser/perf/timeout failures. */
+    external fun bpSetChecked(addr: Long, type: String, len: Int): String
+    /** Empty condition clears the HIT filter and resets observed/matched counters. */
+    external fun bpCondition(addr: Long, condition: String): String
+    /** Current HIT filter, capture settings and consumed-sample counters. */
+    external fun bpConfig(addr: Long): String
     external fun bpClear(addr: Long)
     external fun bpClearHits()
+    /** 只结束断点，保留命中历史（悬浮断点按钮用）。 */
+    external fun bpClearKeepHits(addr: Long)
     /** 清除全部断点（服务端 clearall）。 */
     external fun bpClearAll()
     external fun bpHits(maxN: Int): String
@@ -86,6 +144,12 @@ object NativeBridge {
      */
     external fun bpJavaStack(tid: Int, maxDepth: Int): String
     /** 断点服务最近一条 OK/ERR/INFO 响应（用于确认 set/clear 是否生效）。 */
+    /** 每个断点的累计命中数："addr|type|len|count" 行。 */
+    external fun bpCounts(): String
+    external fun bpCapture(addr: Long, reg: String, offset: Long, size: Int, condition: String): String
+    external fun connectedAgentPid(): Int
+    external fun bpCaptureLogs(pid: Int, max: Int, skip: Int): String
+    external fun bpClearCaptureLogs(pid: Int)
     external fun bpLastLine(): String
     /** 断点服务当前绑定的目标 pid（未运行返回 0）。 */
     external fun bpTargetPid(): Int
@@ -111,20 +175,35 @@ object MT {
     // 可写入扩展类型（字符串，仅编辑用，搜索不支持）
     const val ASCII = 100
     const val UTF16 = 101
+    const val UTF8 = 102
+
+    fun textMode(input: String): Int? = when (input.firstOrNull()) {
+        ':', '：' -> UTF8
+        ';', '；' -> UTF16
+        else -> null
+    }
+
+    fun encodeEditValue(type: Int, input: String): ByteArray? =
+        textMode(input).let { encoding ->
+            if (encoding == null) encode(type, input) else encode(encoding, input.substring(1))
+        }?.takeIf { it.isNotEmpty() }
+
+    fun splitEditValues(input: String): List<String> =
+        if (textMode(input) != null) listOf(input) else input.split(';', '；').map { it.trim() }
 
     fun size(t: Int) = when (t) {
         BYTE -> 1; WORD -> 2; QWORD, DOUBLE -> 8; FLOAT -> 4
-        ASCII, UTF16 -> -1; else -> 4
+        ASCII, UTF8, UTF16 -> -1; else -> 4
     }
 
     fun letter(t: Int) = when (t) {
         BYTE -> "B"; WORD -> "W"; DWORD -> "D"; QWORD -> "Q"
-        FLOAT -> "F"; ASCII -> "A"; UTF16 -> "U"; else -> "E"
+        FLOAT -> "F"; ASCII -> "A"; UTF8 -> "S"; UTF16 -> "U"; else -> "E"
     }
 
     fun name(t: Int) = when (t) {
         BYTE -> "BYTE"; WORD -> "WORD"; DWORD -> "DWORD"; QWORD -> "QWORD"
-        FLOAT -> "FLOAT"; ASCII -> "ASCII"; UTF16 -> "UTF-16LE"; else -> "DOUBLE"
+        FLOAT -> "FLOAT"; ASCII -> "ASCII"; UTF8 -> "UTF-8"; UTF16 -> "UTF-16LE"; else -> "DOUBLE"
     }
 
     /**
@@ -139,7 +218,8 @@ object MT {
         FLOAT -> "F: Float (±3.4e38，7 位有效数字)"
         DOUBLE -> "E: Double (±1.8e308，15 位有效数字)"
         ASCII -> "A: ASCII 字符串（变长）"
-        UTF16 -> "U: UTF-16LE 字符串（变长）"
+        UTF8 -> "文本 UTF-8"
+        UTF16 -> "文本 UTF-16LE"
         else -> "?: 未知类型"
     }
 
@@ -190,6 +270,7 @@ object MT {
     fun encode(t: Int, text: String): ByteArray? = try {
         when (t) {
             ASCII -> text.toByteArray(Charsets.US_ASCII)
+            UTF8 -> text.toByteArray(Charsets.UTF_8)
             UTF16 -> text.toByteArray(Charsets.UTF_16LE)
             else -> {
                 val bb = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
@@ -199,7 +280,13 @@ object MT {
                     DWORD -> bb.putInt(text.trim().toInt())
                     // QWORD 按有符号取值，负数可正常写入（toLong 溢出会抛异常
                     // → 返回 null，调用方提示格式错误）。
-                    QWORD -> bb.putLong(text.trim().toLong())
+                    QWORD -> {
+                        val value = text.trim()
+                        val raw = if (value.endsWith('h', ignoreCase = true))
+                            java.lang.Long.parseUnsignedLong(value.dropLast(1), 16)
+                        else value.toLong()
+                        bb.putLong(raw)
+                    }
                     FLOAT -> bb.putFloat(text.trim().toFloat())
                     else -> bb.putDouble(text.trim().toDouble())
                 }
@@ -219,7 +306,8 @@ object MT {
      * 这是断点寄存器/搜索值显示为 0 的元凶之一）。
      */
     fun parseHex(s: String): Long? = try {
-        val t = s.trim().removePrefix("0x").removePrefix("0X").ifEmpty { "0" }
+        val input = s.trim().removeSuffix(":").removePrefix("0x").removePrefix("0X")
+        val t = if (input.endsWith('h', ignoreCase = true)) input.dropLast(1) else input
         java.lang.Long.parseUnsignedLong(t, 16)
     } catch (_: Exception) {
         null
@@ -264,13 +352,37 @@ object Areas {
 
 class SavedRow(val addr: Long, var type: Int, var label: String,
                var valueText: String, var frozen: Boolean,
-               var name: String = "")   // 用户可自定义标记名
+               var name: String = "") {
+    // 冻结使用写入时的字节，避免显示值刷新或数据类型改变影响冻结。
+    var frozenBytes: ByteArray? = null
+    // 临时文本显示覆盖。保留保存项本来的数值类型，撤回后即可恢复原显示方式。
+    var textWriteType: Int? = null
+    var textWriteSize: Int = 0
+}
 
 /** 悬浮窗各页共享状态。 */
 object OState {
     // 注入方式：true = 零 ptrace（data-only），false = 传统 ptrace 注入器
     var zeroPtrace: Boolean = false
-    @Volatile var pid = 0
+    private data class Target(val pid: Int, val generation: Long)
+    @Volatile private var target = Target(0, 0L)
+    val targetGeneration: Long get() = target.generation
+    var pid: Int
+        get() = target.pid
+        @Synchronized set(value) {
+            if (target.pid == value) return
+            val generation = target.generation + 1
+            UndoStack.reset(generation)
+            synchronized(saved) {
+                saved.forEach { row ->
+                    row.frozen = false
+                    row.frozenBytes = null
+                    row.textWriteType = null
+                    row.textWriteSize = 0
+                }
+                target = Target(value, generation)
+            }
+        }
     @Volatile var pname = "-"
     @Volatile var pkg = ""
     val saved = mutableListOf<SavedRow>()
@@ -296,15 +408,15 @@ object SocketUtil {
      * 注入/换目标之前清理旧 agent。
      *
      * （卸 hook → 关 Lua → 停监听），新 agent 才能 bind 同名 socket；
-     * 拿不到 pid 时退化为对当前连接执行 remove_all_hook。
+     * 拿不到 pid 时退化为对当前连接执行 removeAllHook。
      */
     fun cleanupHooksBeforeInject(reason: String): String {
         if (!runCatching { NativeBridge.socketIsConnected() }.getOrDefault(false)) {
             return "未连接旧 agent，跳过 hook 清理"
         }
-        val before = runCatching { NativeBridge.socketAgentStatus() }.getOrDefault("")
+        val before = runCatching { NativeBridge.socketAgentStatus() }.getOrNull().orEmpty()
         val hooksBefore = Regex("hooks=(\\d+)").find(before)?.groupValues?.get(1) ?: "?"
-        runCatching { NativeBridge.socketSendLua("remove_all_hook()") }
+        runCatching { NativeBridge.socketSendLua("removeAllHook()") }
         runCatching { Thread.sleep(250) }
         return "注入前清理完成（$reason，清理前 hooks=$hooksBefore）"
     }
@@ -448,6 +560,7 @@ object SocketUtil {
                         runCatching { NativeBridge.searchReset() }
                     }
                     overlay.refreshProcRow()
+                    overlay.updateTargetTitle()
                     overlay.toast("已选择 [${OState.pid}] ${OState.pname}")
                 } else {
                     overlay.toast("注入成功，但未解析到进程（可手动选择）")
@@ -465,7 +578,10 @@ object SocketUtil {
 
 /** 冻结：后台线程周期性把冻结行的值写回目标进程。 */
 object Freezer : Thread("atrace-freeze") {
+    private val writeLock = Any()
     @Volatile private var running = false
+
+    fun <T> withWriteLock(action: () -> T): T = synchronized(writeLock, action)
 
     @Synchronized
     fun ensureStarted() {
@@ -481,12 +597,20 @@ object Freezer : Thread("atrace-freeze") {
     override fun run() {
         while (running) {
             val pid = OState.pid
+            val target = OState.targetGeneration
             if (pid > 0) {
-                synchronized(OState.saved) {
-                    for (r in OState.saved) {
-                        if (!r.frozen) continue
-                        val data = MT.encode(r.type, r.valueText) ?: continue
-                        NativeBridge.memWrite(pid, r.addr, data)
+                val rows = synchronized(OState.saved) { OState.saved.filter { it.frozen } }
+                for (row in rows) {
+                    if (OState.pid != pid || OState.targetGeneration != target) break
+                    withWriteLock<Unit> {
+                        val data = synchronized(OState.saved) {
+                            if (row.frozen && row in OState.saved)
+                                row.frozenBytes ?: MT.encode(row.type, row.valueText)
+                            else null
+                        }
+                        if (data != null && OState.pid == pid && OState.targetGeneration == target) {
+                            runCatching { NativeBridge.memWrite(pid, row.addr, data) }
+                        }
                     }
                 }
             }

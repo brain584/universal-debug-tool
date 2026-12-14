@@ -17,8 +17,8 @@ android {
         ndkVersion = "30.0.16248370"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1200
-        versionName = "1.2.0"
+        versionCode = 1201
+        versionName = "1.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -33,7 +33,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // 体积：开 R8 + 资源裁剪（dex 12.5MB → 约 4~6MB）
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // release 也用 debug 签名，保证能直接装
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

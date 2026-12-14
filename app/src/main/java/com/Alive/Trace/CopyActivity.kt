@@ -8,7 +8,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.widget.Toast
 
 /**
  * Android 10+ 禁止后台应用读写剪贴板。这个透明 Activity 短暂
@@ -25,13 +24,16 @@ class CopyActivity : Activity() {
                 cm.setPrimaryClip(ClipData.newPlainText("ATrace", text))
                 true
             }.getOrDefault(false)
-            Toast.makeText(
-                this,
-                if (ok) "已复制: ${text.take(48)}" else "复制失败，请长按下方文本手动复制",
-                Toast.LENGTH_SHORT
-            ).show()
+            // 不再弹 Toast：那是最容易被看见的"闪一下"来源。只写日志。
+            android.util.Log.i("ATraceCopy",
+                if (ok) "copy via activity ok (${text.length} chars)"
+                else "copy via activity failed")
         }
-        Handler(Looper.getMainLooper()).postDelayed({ finish() }, 80)
+        // 立刻退出，并且不要切换动画
+        Handler(Looper.getMainLooper()).post {
+            runCatching { overridePendingTransition(0, 0) }
+            finish()
+        }
     }
 
     companion object {

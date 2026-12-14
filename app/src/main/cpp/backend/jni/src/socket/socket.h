@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <functional>
 
 // imgui 悬浮层使用的加密通道客户端。
 //
@@ -40,6 +41,21 @@ public:
     // 发送命令并最多等待 timeoutMs 毫秒接收响应。
     std::string SendCommand(const std::string& cmd, int timeoutMs = 3000);
 
+    // 只发不等：给「菜单/输入框的答复」用（agent 对这类消息不回包）。
+    bool SendRaw(const std::string& cmd);
+
+    // agent 主动推来的 UI 请求（"UIREQ <id> {...}"）：交给 App 悬浮窗处理。
+    void SetUiRequestHandler(std::function<void(const std::string&)> h);
+
+    // agent 推来的实时脚本输出（"LUAOUT <id> <行>"）→ (id, 文本)
+    void SetLuaOutputHandler(std::function<void(int, const std::string&)> h);
+
+    // 脚本进入/退出「等用户」状态（菜单、输入框）：(id, paused)
+    void SetLuaPauseHandler(std::function<void(int, bool)> h);
+
+    // 脚本执行完成："LUADONE <id>\n<输出>"（一次执行一个 id，可并发多个）。
+    void SetLuaDoneHandler(std::function<void(int, const std::string&)> h);
+
 private:
     bool LoadKeyFile();
     int  ConnectOnce();
@@ -59,6 +75,7 @@ private:
     std::atomic<bool>         m_connected{false};
     std::atomic<bool>         m_connecting{false};
     std::atomic<int>          m_agent_pid{-1};
+    std::atomic<bool>         m_luaPending{false};  // lua 命令在飞（脚本可能卡在菜单）
 
     mutable std::mutex        m_status_mutex;
     std::string               m_status;
@@ -68,6 +85,7 @@ private:
     std::string               m_last_event;
     std::string               m_last_response;
 
+    std::mutex                m_cmd_mutex;   // SendCommand 串行（响应槽只有一个）
     mutable std::mutex        m_io_mutex;   // 保护 m_fd + m_send_counter
     int                       m_fd = -1;
     int                       m_relay_read = -1;
@@ -79,6 +97,12 @@ private:
 
     uint8_t                   m_key[32];
     uint8_t                   m_nonce[12];
+
+    std::mutex                     m_ui_handler_mutex;
+    std::function<void(const std::string&)> m_ui_handler;
+    std::function<void(int, const std::string&)> m_luaout_handler;
+    std::function<void(int, bool)> m_luapause_handler;
+    std::function<void(int, const std::string&)> m_luadone_handler;
 
     std::mutex                m_resp_mutex; // 保护 m_resp_ready / m_resp_text
     std::condition_variable   m_resp_cv;

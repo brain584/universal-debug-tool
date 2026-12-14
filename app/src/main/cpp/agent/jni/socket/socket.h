@@ -31,6 +31,16 @@ int AgentSocketStart();
 // 返回 0 = 已启动（或已在运行）；-1 = blob 为空；-2 = blob 校验失败/启动失败。
 AGENT_API int AgentStartWithAuth(const void* blob);
 
+
+// 悬浮窗交互（阻塞式菜单/输入框）：把请求 JSON 推给 App，等用户选择后回填。
+//   json 形如 {"kind":"menu","multi":false,"title":"","default":0,"items":["a","b"]}
+//   返回 0 = 拿到结果（out 为 App 回传的 JSON，如 {"sel":2} / {"cancel":true}）
+//        -1 = 未连接客户端 / 等待期间连接断开
+int AgentUiRequest(const char* json, char* out, int cap);
+
+// 取消所有仍在阻塞等待的 UI 请求（停服务/重置时调用）。
+void AgentUiCancelAll();
+
 // 停止服务端，关闭监听 socket 并删除 socket 文件。
 void AgentSocketStop();
 

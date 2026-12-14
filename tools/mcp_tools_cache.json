@@ -1,7 +1,7 @@
 [
  {
   "name": "run_lua",
-  "description": "在目标进程的 LuaJIT 里执行一段 Lua 脚本，返回本次执行的结果与 print 输出。目标内注入了宿主 API：getBase / hookCPU / hookfunc / removehook / call / msleep / read* / write* / regsOf / setReg / print / api() / help()。**第一次用请先执行 api() 或 help()**，它会返回全部函数的签名(sig)、返回值(ret)、说明(desc) 和示例(example)；api(\"hookfunc\") 可单查一个。",
+  "description": "SO 通道已连接时在目标进程执行 Lua，未连接时在 App 内执行普通 Lua。本地支持普通 Lua、FFI、api()、help()、prompt() 和菜单；文件 IO、系统命令和动态加载仍受限。目标接口需要先注入并连接 SO 通道。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -15,8 +15,68 @@
   }
  },
  {
+  "name": "il2cpp",
+  "description": "IL2CPP 反射工具（不依赖 ffi/新库：用 agent 的 symbols() 建符号表 + nativeCall 直接调 il2cpp C API）。cmd: init / find / methods / fields / getstatic / setstatic / invoke / new / string / eval。class 传短名或“命名空间.类名”；method/field 传名字；args 传 Lua 字面量列表（如 1,\"abc\"）；string 时 text 传字符串内容；eval 时 script 里可直接用 M（库对象）。需要已注入并连接 SO 通道。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "cmd": {
+     "type": "string"
+    },
+    "class": {
+     "type": "string"
+    },
+    "method": {
+     "type": "string"
+    },
+    "field": {
+     "type": "string"
+    },
+    "args": {
+     "type": "string"
+    },
+    "value": {
+     "type": "string"
+    },
+    "argc": {
+     "type": "string"
+    },
+    "script": {
+     "type": "string"
+    },
+    "lib": {
+     "type": "string"
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "cmd"
+   ]
+  }
+ },
+ {
+  "name": "kill",
+  "description": "终止：type=task 取消排队中的主线程任务（target=任务 id，0=全部）；type=script 结束当前脚本；type=pid 杀进程（target=pid，走 root 引擎，可杀卡死的 agent）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "type": "string"
+    },
+    "target": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "type"
+   ]
+  }
+ },
+ {
   "name": "agent_status",
-  "description": "查询手机端 agent socket 是否已连接（脚本执行的前提）",
+  "description": "查询 agent 连接及目标进程摘要；未连接不影响 run_lua 执行 App 本地 Lua",
   "inputSchema": {
    "type": "object",
    "properties": {},
@@ -34,7 +94,7 @@
  },
  {
   "name": "list_modules",
-  "description": "列出目标进程已加载的模块（需先连接 agent）",
+  "description": "列出当前目标进程模块；优先使用 agent，未连接时通过 root 引擎读取 /proc/<pid>/maps",
   "inputSchema": {
    "type": "object",
    "properties": {},
@@ -424,10 +484,14 @@
  },
  {
   "name": "bp_status",
-  "description": "查询硬件断点服务状态：是否运行、目标 pid、状态文本、最近一条 OK/ERR",
+  "description": "查询硬件断点服务状态：是否运行、目标 pid、状态文本、最近一条 OK/ERR；可选 addr 查询该断点条件、捕获配置及样本计数，不重装断点。",
   "inputSchema": {
    "type": "object",
-   "properties": {},
+   "properties": {
+    "addr": {
+     "type": "string"
+    }
+   },
    "required": []
   }
  },
@@ -455,10 +519,13 @@
  },
  {
   "name": "bp_set",
-  "description": "下硬件断点。addr 可直接给地址，也可用 module+offset（如 module=libtutorial.so, offset=0x1234）。type: x=执行(rw=读写数据)，默认 x；len: 1/2/4/8，执行断点用 4",
+  "description": "下硬件断点。addr 可直接给地址，也可用 module+offset（如 module=libtutorial.so, offset=0x1234）。pid 可选，用于校验断点服务绑定目标，省略时使用当前目标进程。type: x=执行(rw=读写数据)，默认 x；len: 1/2/4/8，执行断点用 4。可选 capture_reg（如 x0）、capture_offset（有符号十进制或 0x）、capture_size（0..1024，0 表示关闭捕获）、capture_condition（如 count>=512 或 mem:x1+0x18:4==0x7f454c46）。condition 可选，使用 count/reg/mem 表达式在 HIT/CAPTURE 输出前过滤；空串清除。count 是自配置以来已消费的 perf 样本数，不代表全部 CPU 命中；condition 不暂停线程。命中后按寄存器加偏移读取，run_lua 执行 logAll() 查看；内存是事件接收后的近实时快照。",
   "inputSchema": {
    "type": "object",
    "properties": {
+    "pid": {
+     "type": "integer"
+    },
     "addr": {
      "type": "string"
     },
@@ -473,6 +540,21 @@
     },
     "len": {
      "type": "integer"
+    },
+    "condition": {
+     "type": "string"
+    },
+    "capture_reg": {
+     "type": "string"
+    },
+    "capture_offset": {
+     "type": "string"
+    },
+    "capture_size": {
+     "type": "integer"
+    },
+    "capture_condition": {
+     "type": "string"
     }
    },
    "required": []
@@ -496,6 +578,15 @@
  {
   "name": "bp_clear_all",
   "description": "清除所有断点",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  }
+ },
+ {
+  "name": "bp_clear_hits",
+  "description": "清空命中记录与累计计数（不删断点本身）。高频断点会把命中环形缓冲塞满，先 bp_clear_hits 再下新断点，才能拿到干净数据。",
   "inputSchema": {
    "type": "object",
    "properties": {},

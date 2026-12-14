@@ -3,6 +3,7 @@
 #include "Injector.h"
 #include "ProcessMonitor.h"
 #include "BreakpointService.h"
+#include "MemEngine.h"
 #include "RemoteProcess.h"
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +119,7 @@ void printUsage(const char* prog) {
     printf("      --key-file <p>   Channel key file (44 bytes: 32B key + 12B nonce)\n");
     printf("      --client-uid <u> GUI uid allowed to connect directly (relay uses root)\n");
     printf("  -B, --bp <pid>       Hardware breakpoint/watchpoint service (root)\n");
+    printf("  -E, --engine <pid>   Memory search engine service (root, no injection)\n");
     printf("  -h, --help           Show this help\n");
 }
 
@@ -145,6 +147,7 @@ int main(int argc, char* argv[]) {
     std::string protStr;
     unsigned long long allocSize = 0;
     pid_t bpPid = 0;
+    pid_t enginePid = 0;
     pid_t parentPid = 0;
     
     // 解析命令行
@@ -165,6 +168,7 @@ int main(int argc, char* argv[]) {
         {"key-file",    required_argument, nullptr, 1001},
         {"client-uid",  required_argument, nullptr, 1002},
         {"bp",          required_argument, nullptr, 'B'},
+        {"engine",      required_argument, nullptr, 'E'},
         {"parent",      required_argument, nullptr, 1003},
         {"alloc",        required_argument, nullptr, 'A'},
         {"prot",         required_argument, nullptr, 'P'},
@@ -173,7 +177,7 @@ int main(int argc, char* argv[]) {
     };
     
     int opt;
-    while ((opt = getopt_long(argc, argv, "p:l:i:mHSwd:Dt:nChr:B:AP:", longOpts, nullptr)) != -1) {
+    while ((opt = getopt_long(argc, argv, "p:l:i:mHSwd:Dt:nChr:B:E:AP:", longOpts, nullptr)) != -1) {
         switch (opt) {
             case 'p': pkgName = optarg; break;
             case 'l': libPath = optarg; break;
@@ -191,6 +195,7 @@ int main(int argc, char* argv[]) {
         case 1001: channelKeyFile = optarg; break;
         case 1002: clientUid = (uint32_t)strtoul(optarg, nullptr, 10); break;
             case 'B': bpPid = atoi(optarg); break;
+            case 'E': enginePid = atoi(optarg); break;
             case 1003: parentPid = atoi(optarg); break;
             case 'A': allocSize = strtoull(optarg, nullptr, 0); break;
             case 'P': protStr = optarg; break;
@@ -204,6 +209,11 @@ int main(int argc, char* argv[]) {
     }
 
     // 验证参数
+    // 内存引擎模式（GG 同款）：root 直接读目标内存，不注入任何东西。
+    if (enginePid > 0) {
+        return RunMemEngine((pid_t)enginePid);
+    }
+
     // 断点服务模式不需要注入参数。
     if (bpPid > 0) {
         // 不会再出现"App 重装/被杀后断点进程/断点残留"。
@@ -269,24 +279,36 @@ int main(int argc, char* argv[]) {
     // 获取目标 PID
     if (targetPid <= 0) {
         if (watchMode) {
-            // 检查进程是否已经运行
+            // 检查进程是否已经运行。
+            // 以前这里直接报错退出，导致"am start 之后才启动 watch"必然失败：
+            // am start 返回时进程往往已经起来了，watch 一看"已在运行"就 return 1，
+            // 上层只能回退，白等一趟（实测总耗时从 1.3s 涨到 4.8s）。
+            // 现在改成：已经在跑就**立刻注入**，没跑就继续等。
             pid_t existingPid = Utils::getProcessPid(pkgName);
             if (existingPid > 0) {
-                LOGE("Process already running (pid=%d), cannot use watch mode", existingPid);
-                return 1;
+                LOGI("Process already running (pid=%d), inject immediately", existingPid);
+                targetPid = existingPid;
+            } else {
+                // 用轮询，不用 logcat/inotify 监听：
+                // ProcessMonitor 依赖 logcat 事件，Android 16 实测收不到
+                //（日志里固定是 "Monitoring via logcat... -> Monitor timeout"），
+                // 结果每次都快路径超时失败。这里 5ms 扫一次 /proc，纯本地、无 su。
+                LOGI("Polling for process %s (timeout %dms)...",
+                     pkgName.c_str(), timeout > 0 ? timeout : 8000);
+                int limit = timeout > 0 ? timeout : 8000;
+                int waited = 0;
+                while (waited < limit) {
+                    usleep(5 * 1000);
+                    waited += 5;
+                    pid_t p = Utils::getProcessPid(pkgName);
+                    if (p > 0) { targetPid = p; break; }
+                }
+                if (targetPid <= 0) {
+                    LOGE("Timeout waiting for process");
+                    return 1;
+                }
+                LOGI("Process started with PID: %d (after %dms)", targetPid, waited);
             }
-            
-            LOGI("Waiting for process %s to start...", pkgName.c_str());
-            
-            ProcessMonitor monitor;
-            targetPid = monitor.waitForProcess(pkgName, timeout);
-            
-            if (targetPid <= 0) {
-                LOGE("Timeout waiting for process");
-                return 1;
-            }
-            
-            LOGI("Process started with PID: %d", targetPid);
         } else {
             targetPid = Utils::getProcessPid(pkgName);
             if (targetPid <= 0) {

@@ -232,7 +232,10 @@ void SetSuPath(const std::string& p) {
 // ── 注入（ptrace）──
 // 在 `su` 下为指定参数运行独立注入器可执行文件并返回捕获的输出。
 // 必须在后台线程调用：`su` + ptrace 注入可能耗时。
-std::string RunInjectorArgs(const std::string& args) {
+// 拼出完整的注入器命令行：<inj> <args> <通道参数> -l <agent>（含 timeout 20）。
+// overlay_bridge 的"一条 su 快路径"必须复用它——少了 -l/--key-file/--client-uid，
+// 注入器会直接打 usage 退出（这就是之前快路径每次都失败的原因）。
+std::string BuildInjectorInner(const std::string& args) {
     // 通道认证参数：把 App 私有目录的密钥文件路径与 GUI uid 传给注入器；
     // 注入器读取后经远程内存写入目标进程（不再落公共路径）。
     std::string chanArgs;
@@ -267,7 +270,20 @@ std::string RunInjectorArgs(const std::string& args) {
     // 经 SuWrap 提权执行注入器（内部会补 PATH 并用 sh -c 包一层）。
     // chanArgs 携带 --key-file / --client-uid，由注入器写入目标进程内存。
     // 而它继承了 App 的监听 fd，会导致 28471 端口"假死"（LISTEN 但无人 accept）。
-    std::string cmd = SuWrap("timeout 20 " + inj + " " + args + chanArgs + " -l " + agent);
+    std::string cmd = "timeout 20 " + inj + " " + args + chanArgs + " -l " + agent;
+    return cmd;
+}
+
+// 供 popen 使用（内部再加 su 包装）
+std::string BuildInjectorCommand(const std::string& args) {
+    std::string inner = BuildInjectorInner(args);
+    if (inner.rfind("错误", 0) == 0) return inner;
+    return SuWrap(inner);
+}
+
+std::string RunInjectorArgs(const std::string& args) {
+    std::string cmd = BuildInjectorCommand(args);
+    if (cmd.rfind("错误", 0) == 0) return cmd;
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) return "错误: 无法启动 su（popen 失败，见「注入器自检」诊断）";
 
@@ -674,18 +690,28 @@ bool ReadRemotePages(int pid, const std::vector<uintptr_t>& pages,
     return true;
 }
 
-bool WriteRemoteDword(int pid, uintptr_t addr, uint32_t value) {
-    unsigned char b0 = (unsigned char)(value & 0xff);
-    unsigned char b1 = (unsigned char)((value >> 8) & 0xff);
-    unsigned char b2 = (unsigned char)((value >> 16) & 0xff);
-    unsigned char b3 = (unsigned char)((value >> 24) & 0xff);
-    char cmd[320];
-    snprintf(cmd, sizeof(cmd),
-        "printf \"\\x%02x\\x%02x\\x%02x\\x%02x\" | dd of=/proc/%d/mem bs=1 seek=%llu conv=notrunc 2>&1",
-        b0, b1, b2, b3, pid, (unsigned long long)addr);
-    std::string out = RunSuCommand(cmd);
-    // dd 成功时打印 "N+0 records in"。
-    return out.find("records in") != std::string::npos;
+bool WriteRemoteBytes(int pid, uintptr_t addr, const uint8_t* bytes, size_t len) {
+    if (pid <= 0 || !bytes || len == 0) return false;
+    // 分块限制 shell 参数长度。用 printf %b 的 \0NNN 八进制语法传二进制数据。
+    constexpr size_t kChunkSize = 4096;
+    for (size_t offset = 0; offset < len;) {
+        const size_t count = std::min(kChunkSize, len - offset);
+        std::string cmd = "printf '%b' '";
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned byte = bytes[offset + i];
+            cmd += "\\0";
+            cmd += static_cast<char>('0' + (byte >> 6));
+            cmd += static_cast<char>('0' + ((byte >> 3) & 7));
+            cmd += static_cast<char>('0' + (byte & 7));
+        }
+        cmd += "' | dd of=/proc/" + std::to_string(pid) + "/mem bs=1 seek=" +
+               std::to_string(addr + offset) + " conv=notrunc && printf 'ATrace_write_ok\\n'";
+        const std::string output = RunSuCommand(cmd);
+        if (output.find("\nATrace_write_ok\n") == std::string::npos &&
+            output != "ATrace_write_ok\n") return false;
+        offset += count;
+    }
+    return true;
 }
 
 extern "C" {
