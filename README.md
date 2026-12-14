@@ -189,7 +189,7 @@ $env:JAVA_HOME='<JDK 21 路径>'
 ### 内存搜索
 
 - **默认路径是项目内的独立 root 引擎**：App 经 JNI / 管道调用 `injector --engine <pid>`，实际扫描由 `injector/src/MemEngine.cpp` 执行，不依赖注入 agent。精确值、范围、结果改善、模糊快照和比较都优先走这一路径。
-- 引擎通过 `process_vm_readv` 批量读取目标，包含 pagemap 剪枝、不可读页回退、快照和结果管理。这里描述的是当前实现，不表示与 GameGuardian 的源码或算法完全一致，也不提供速度保证。
+- 引擎通过 `process_vm_readv` 批量读取目标，包含 pagemap 剪枝、不可读页回退、快照和结果管理。
 - **旧实现保留为回退**：主引擎启动失败时，精确/范围搜索回退到 App 内适配的 MemorySearch（MIT）`SearchEngine` / `MemSu` 路径；模糊与改善也保留 App 侧旧回退。MemorySearch 仍参与构建，但不是默认主搜索引擎。
 - 搜索页和 MCP 共用 `NativeBridge.searchStart/searchRefine/fuzzyStart/fuzzyFilter` 及同一结果集；任一端新搜索会覆盖当前结果。Lua 的 `scan/scanRange` 是目标内字节模式扫描，并非搜索页的数值/模糊搜索 API。
 - 1.2.1 的接口统一没有将现有 root 搜索算法换回 MemorySearch；主引擎仍保留。
