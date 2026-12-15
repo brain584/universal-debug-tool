@@ -130,7 +130,7 @@ tools\atrace_lua.bat demo.lua        :: 直接把本地 .lua 推到手机执行�
 | `string` | 建 C# string 并回读校验 | `text` |
 | `eval` | 在已 `init` 的 `M` 库上执行自定义 Lua | `script` |
 
-脚本库路径默认 `/storage/emulated/0/rbwork/il2cpp.lua`，可用 `lib` 参数覆盖；`eval` 里可直接用 `M`（库对象）、`H()`（十六进制格式化）和普通的 Lua API。
+脚本库路径默认 `/storage/emulated/0/rbwork/il2cpp.lua`(il2cpp解析脚本请自行编写，本项目不提供任何可以直接攻击的脚本)，可用 `lib` 参数覆盖；`eval` 里可直接用 `M`（库对象）、`H()`（十六进制格式化）和普通的 Lua API。
 
 ### 无 ptrace 的条件命中过滤
 
